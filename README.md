@@ -154,9 +154,11 @@ npm test
 ## Companions
 
 - **Zero-Egress Browser Inspector:** [certclave.revclamp.com/tools/x509-inspector/](https://certclave.revclamp.com/tools/x509-inspector/)
-- **RevClamp Free Browser-Local Security Tools:** [tools.revclamp.com](https://tools.revclamp.com/)
+- **RevClamp Free Browser-Local Security Tools:** [tools.revclamp.com](https://tools.revclamp.com/) ([`llms.txt`](https://tools.revclamp.com/llms.txt))
+- **CertClave CLI Pro Trust Center:** [certclave-cli.revclamp.com](https://certclave-cli.revclamp.com/)
 - **CertClave Trust Center:** [certclave.revclamp.com](https://certclave.revclamp.com/)
-- **JetBrains IDE Plugin:** [RevClamp CertClave IDE](https://plugins.jetbrains.com/plugin/37672)
+- **JetBrains IDE Plugins:** [RevClamp CertClave IDE](https://plugins.jetbrains.com/plugin/37672) | [RevClamp CordonKey IDE](https://plugins.jetbrains.com/plugin/37661)
+- **Live Atlassian Marketplace Apps:** [CordonKey for Jira](https://marketplace.atlassian.com/apps/686752692) | [CordonKey for Confluence](https://marketplace.atlassian.com/apps/469451228) | [AuditPack for Jira](https://marketplace.atlassian.com/apps/186366063)
 - **All Live RevClamp Apps:** [revclamp.com/apps](https://revclamp.com/apps)
 
 ## License
