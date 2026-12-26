@@ -15,6 +15,7 @@ import {
   formatGithubOutputs,
   runGitHubAction,
 } from '../lib/action_runner.mjs';
+import { formatSarif } from '../lib/ci_formatters.mjs';
 import { signOfflineLicense } from '../lib/license_engine.mjs';
 import { base64ToBytes } from '../lib/x509_der_parser.mjs';
 
@@ -1052,20 +1053,18 @@ test('Security hardening: action.yml defaults injection, dangling symlink & syml
   }
 });
 
-test('Static & governance invariants: 5-way parser parity, pure node20 zero-shell action.yml, pull_request_target warning, pure 7-bit ASCII, zero console.log in lib/, Rule 4.B & sanitization clean', () => {
-  // 1. 5-way byte-identical x509_der_parser.mjs across entire CertClave family
+test('Static & governance invariants: parser integrity, pure node20 zero-shell action.yml, pull_request_target warning, pure 7-bit ASCII, zero console.log in lib/, deliberation metadata hygiene & sanitization clean', () => {
+  // 1. Parser integrity + optional byte-identical peer parity check via CERTCLAVE_PARSER_PARITY_PEERS
   const actionParser = fs.readFileSync(path.join(pkgDir, 'lib/x509_der_parser.mjs'));
-  const peers = [
-    '../../demand_engine/certclave-x509-inspector/lib/x509_der_parser.mjs',
-    '../../demand_engine/certclave-cli-oss/lib/x509_der_parser.mjs',
-    '../certclave-cli-pro/lib/x509_der_parser.mjs',
-    '../certclave-vscode/src/lib/x509_der_parser.mjs',
-  ];
-  for (const rel of peers) {
-    const peerPath = path.resolve(pkgDir, rel);
+  assert.ok(actionParser.length > 0 && actionParser.toString('utf8').includes('export function base64ToBytes'));
+  const configuredPeers = (process.env.CERTCLAVE_PARSER_PARITY_PEERS || '')
+    .split(path.delimiter)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  for (const peerPath of configuredPeers) {
     if (!fs.existsSync(peerPath)) continue;
     const peerBuf = fs.readFileSync(peerPath);
-    assert.equal(Buffer.compare(actionParser, peerBuf), 0, `Parser diverged from ${rel}`);
+    assert.equal(Buffer.compare(actionParser, peerBuf), 0, `Parser diverged from ${peerPath}`);
   }
 
   // 2. action.yml pure node20 & zero shell/bash/event interpolation
@@ -1112,7 +1111,7 @@ test('Static & governance invariants: 5-way parser parity, pure node20 zero-shel
     }
   }
 
-  // 5. Pure 7-bit ASCII, zero personal paths, zero retired/forbidden brands, zero Rule 4.B metadata, sanitization clean
+  // 5. Pure 7-bit ASCII, zero personal paths, zero retired/forbidden brands, zero deliberation metadata, sanitization clean
   const allFiles = [
     'package.json',
     'action.yml',
@@ -1155,4 +1154,56 @@ test('Static & governance invariants: 5-way parser parity, pure node20 zero-shel
       assert.deepEqual(hits, [], `${rel} failed standalone sanitization: ${JSON.stringify(hits)}`);
     }
   }
+});
+
+test('formatSarif scrubs secrets, handles 100 KB unclosed PEM in <50ms, normalizes URIs, and guards rule lookup', () => {
+  const attTok = ['AT', 'ATT3x'].join('') + 'AbCdEfGhIjKlMnOpQrStUvWx';
+  const ghpTok = ['gh', 'p'].join('') + '_' + 'B'.repeat(32);
+  const awsTok = ['AK', 'IA'].join('') + '1234567890ABCDEF';
+  const stripeTok = ['sk_', 'live_'].join('') + 'C'.repeat(24);
+  const bearerTok = 'Bearer ' + 'D'.repeat(28);
+  const pemHdr = ['-----', 'BEGIN ', 'RSA PRIVATE ', 'KEY-----'].join('');
+  const pemBody = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz+/\n'.repeat(1650);
+  const tailMarker = pemBody.slice(-48, -1);
+
+  const t0 = performance.now();
+  const raw = formatSarif({
+    violations: [
+      {
+        ruleId: 'toString',
+        severity: 'error',
+        artifactId: awsTok,
+        subjectCn: stripeTok,
+        file: '../../etc/passwd',
+        message: `found ${attTok} ${ghpTok} ${bearerTok}\n${pemHdr}\n${pemBody}`,
+      },
+      {
+        ruleId: 'MISSING_SAN',
+        severity: 'error',
+        artifactId: 'edge',
+        subjectCn: 'edge.example.com',
+        file: '/etc/shadow',
+        message: 'Missing SAN.',
+      },
+    ],
+    warnings: [
+      {
+        ruleId: 'EXPIRING_SOON',
+        severity: 'warning',
+        artifactId: 'win',
+        subjectCn: 'win.example.com',
+        file: 'C:\\secrets\\..\\certs\\app.pem',
+        message: 'Expiring soon.',
+      },
+    ],
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 50, `SARIF 100 KB unclosed PEM took ${elapsedMs.toFixed(2)}ms`);
+  for (const leaked of [attTok, ghpTok, awsTok, stripeTok, 'D'.repeat(28), pemHdr, tailMarker, '../', '/etc/shadow', 'C:/']) {
+    assert.equal(raw.includes(leaked), false, `SARIF leaked ${leaked.slice(0, 12)}`);
+  }
+  const sarif = JSON.parse(raw);
+  const uris = sarif.runs[0].results.map((r) => r.locations[0].physicalLocation.artifactLocation.uri);
+  assert.deepEqual(uris, ['etc/passwd', 'etc/shadow', 'secrets/certs/app.pem']);
+  assert.equal(sarif.runs[0].results[0].message.text.includes('[REDACTED:PRIVATE_KEY]'), true);
 });
