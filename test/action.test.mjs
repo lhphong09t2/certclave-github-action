@@ -18,6 +18,38 @@ import {
 import { signOfflineLicense } from '../lib/license_engine.mjs';
 import { base64ToBytes } from '../lib/x509_der_parser.mjs';
 
+function scanStandaloneSanitization(text) {
+  const input = String(text ?? '');
+  const patterns = [
+    ['AWS_ACCESS_KEY', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
+    ['GITHUB_TOKEN', /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g],
+    ['STRIPE_LIVE_KEY', /\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b/g],
+    ['SLACK_TOKEN', /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g],
+    ['PEM_PRIVATE_KEY', /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g],
+    ['LOCAL_WORKSTATION_PATH', /(?:\/(?:Users|home)\/[A-Za-z0-9._-]+|(?<=^|[\s"'=])~\/[A-Za-z0-9._/-]+)/g],
+    [
+      'INTERNAL_MONOREPO_PATH',
+      new RegExp(
+        '(?:\\.scratch/(?:dos' + 'siers|sand' + 'boxes)/|boun' + 'ties/' + 'veri' + 'fier\\.mjs)',
+        'g'
+      ),
+    ],
+    ['HIDDEN_UNICODE_OR_BIDI', /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g],
+    [
+      'DELIBERATION_TAG',
+      new RegExp('\\[[A-Z]{1,2}\\]:|\\bR\\d+-P[0-2]-\\d+\\b|\\bDEL' + 'IB-T\\d+-\\d+\\b', 'g'),
+    ],
+  ];
+  const hits = [];
+  for (const [rule, re] of patterns) {
+    let m;
+    while ((m = re.exec(input)) !== null) {
+      hits.push({ rule, len: m[0].length });
+    }
+  }
+  return hits;
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(__dirname, '..');
 const entryPath = path.join(pkgDir, 'src', 'index.mjs');
@@ -1020,8 +1052,23 @@ test('Security hardening: action.yml defaults injection, dangling symlink & syml
   }
 });
 
-test('Static invariants: pure node20 zero-shell action.yml, pull_request_target warning, pure 7-bit ASCII, zero console.log in lib/', () => {
-  // 1. action.yml pure node20 & zero shell/bash/event interpolation
+test('Static & governance invariants: 5-way parser parity, pure node20 zero-shell action.yml, pull_request_target warning, pure 7-bit ASCII, zero console.log in lib/, Rule 4.B & sanitization clean', () => {
+  // 1. 5-way byte-identical x509_der_parser.mjs across entire CertClave family
+  const actionParser = fs.readFileSync(path.join(pkgDir, 'lib/x509_der_parser.mjs'));
+  const peers = [
+    '../../demand_engine/certclave-x509-inspector/lib/x509_der_parser.mjs',
+    '../../demand_engine/certclave-cli-oss/lib/x509_der_parser.mjs',
+    '../certclave-cli-pro/lib/x509_der_parser.mjs',
+    '../certclave-vscode/src/lib/x509_der_parser.mjs',
+  ];
+  for (const rel of peers) {
+    const peerPath = path.resolve(pkgDir, rel);
+    if (!fs.existsSync(peerPath)) continue;
+    const peerBuf = fs.readFileSync(peerPath);
+    assert.equal(Buffer.compare(actionParser, peerBuf), 0, `Parser diverged from ${rel}`);
+  }
+
+  // 2. action.yml pure node20 & zero shell/bash/event interpolation
   const actionYml = fs.readFileSync(path.join(pkgDir, 'action.yml'), 'utf8');
   assert.match(actionYml, /name:\s*'RevClamp CertClave CI Gate'/);
   assert.match(actionYml, /using:\s*'node20'/);
@@ -1065,29 +1112,47 @@ test('Static invariants: pure node20 zero-shell action.yml, pull_request_target 
     }
   }
 
-  // 4. Pure 7-bit ASCII and clean package claims
+  // 5. Pure 7-bit ASCII, zero personal paths, zero retired/forbidden brands, zero Rule 4.B metadata, sanitization clean
   const allFiles = [
     'package.json',
     'action.yml',
     'LICENSE',
+    'COMMERCIAL.md',
     'README.md',
     'SECURITY.md',
     ...runtimeFiles,
     'test/action.test.mjs',
   ];
+  const licenseTxt = fs.readFileSync(path.join(pkgDir, 'LICENSE'), 'utf8');
+  assert.ok(licenseTxt.startsWith('MIT License\n\nCopyright (c) 2026 RevClamp'));
+  assert.equal(/Commercial Terms/i.test(licenseTxt), false, 'LICENSE must stay standalone SPDX MIT');
+  const personalToken = ['phon', 'gle'].join('');
+  const retiredBrandRe = new RegExp(['cert', 'lens'].join('[-_]?'), 'i');
   const forbiddenRe = new RegExp(
     [
+      ['Flow', 'Bench'].join('') + '\\s+Lab',
       ['Runs', 'on', 'Atlassian'].join('\\s+'),
       'SOC\\s*2\\s+certified',
     ].join('|'),
+    'i'
+  );
+  const metadataRe = new RegExp(
+    '\\[(' + ['G', 'GF', 'O', 'A', 'S', 'SO', 'GO', 'GS', 'X'].join('|') + ')\\]|' +
+    ['Rou', 'nd'].join('') + '\\s+[0-9]+|' +
+    ['DEL', 'IB-T'].join(''),
     'i'
   );
 
   for (const rel of allFiles) {
     const src = fs.readFileSync(path.join(pkgDir, rel), 'utf8');
     assert.equal(/[^\x09\x0A\x0D\x20-\x7E]/.test(src), false, `${rel} must be pure 7-bit ASCII`);
+    assert.equal(src.toLowerCase().includes(personalToken), false, `${rel} must not contain personal paths`);
+    assert.equal(retiredBrandRe.test(src), false, `${rel} must not contain retired brand name`);
     if (!rel.endsWith('.test.mjs')) {
       assert.equal(forbiddenRe.test(src), false, `${rel} contains forbidden claim`);
+      assert.equal(metadataRe.test(src), false, `${rel} contains deliberation metadata`);
+      const hits = scanStandaloneSanitization(src);
+      assert.deepEqual(hits, [], `${rel} failed standalone sanitization: ${JSON.stringify(hits)}`);
     }
   }
 });

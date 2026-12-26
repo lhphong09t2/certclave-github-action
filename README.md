@@ -154,5 +154,11 @@ npm test
 ## Companions
 
 - **Zero-Egress Browser Inspector:** [certclave.revclamp.com/tools/x509-inspector/](https://certclave.revclamp.com/tools/x509-inspector/)
+- **RevClamp Free Browser-Local Security Tools:** [tools.revclamp.com](https://tools.revclamp.com/)
 - **CertClave Trust Center:** [certclave.revclamp.com](https://certclave.revclamp.com/)
 - **JetBrains IDE Plugin:** [RevClamp CertClave IDE](https://plugins.jetbrains.com/plugin/37672)
+- **All Live RevClamp Apps:** [revclamp.com/apps](https://revclamp.com/apps)
+
+## License
+
+Standalone SPDX `MIT` License -- see [`LICENSE`](./LICENSE). Optional offline air-gapped Team/Enterprise `.lic` terms are documented separately in [`COMMERCIAL.md`](./COMMERCIAL.md).
