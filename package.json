@@ -1,0 +1,36 @@
+{
+  "name": "@revclamp/certclave-github-action",
+  "version": "1.0.0",
+  "description": "Zero-egress GitHub Action for X.509/CSR/JKS/PKCS#12 CA/B Forum SC-081v3 and SPKI pin-drift CI gates.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "license": "MIT",
+  "homepage": "https://certclave.revclamp.com/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lhphong09t2/certclave-github-action.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lhphong09t2/certclave-github-action/issues"
+  },
+  "keywords": [
+    "github-action",
+    "certclave",
+    "x509",
+    "spki",
+    "sc-081v3",
+    "tls",
+    "sarif",
+    "junit",
+    "jks",
+    "pkcs12",
+    "zero-egress"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {}
+}

@@ -1,0 +1,109 @@
+name: 'RevClamp CertClave CI Gate'
+author: 'RevClamp'
+description: 'Zero-egress X.509, CSR, JKS, and PKCS#12 CA/B Forum SC-081v3 and SPKI pin-drift CI gate.'
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  path:
+    description: 'Single certificate/CSR file (Free Core) or directory path (<= 10 files Free eval; up to 5,000 files with Pro license).'
+    required: true
+  mode:
+    description: 'Execution mode: auto, single, fleet-scan, pin-check, or baseline.'
+    required: false
+    default: 'auto'
+  glob:
+    description: 'Optional comma-separated glob filter for directory scans (for example "**/*.pem,**/*.jks").'
+    required: false
+    default: ''
+  manifest:
+    description: 'Path to SPKI pin baseline manifest JSON (pins.json) for pin-check mode.'
+    required: false
+    default: ''
+  strict-manifest:
+    description: 'Fail CI when unpinned certificate artifacts exist outside the manifest (true or false).'
+    required: false
+    default: 'false'
+  target:
+    description: 'CA/B Forum Ballot SC-081v3 leaf validity ceiling in days: 200, 100, or 47 (exact millisecond check).'
+    required: false
+    default: '100'
+  min-days:
+    description: 'Minimum days remaining before certificate expiry (integer 0..365).'
+    required: false
+    default: '14'
+  max-files:
+    description: 'Maximum certificate files scanned (1..5000). Defaults to 10 in Free eval mode and 1000 in Pro mode.'
+    required: false
+    default: ''
+  sarif-file:
+    description: 'Optional output path for SARIF v2.1.0 JSON (GitHub Code Scanning).'
+    required: false
+    default: ''
+  junit-file:
+    description: 'Optional output path for strict XML 1.0 JUnit report.'
+    required: false
+    default: ''
+  json-file:
+    description: 'Optional output path for full JSON gate report.'
+    required: false
+    default: ''
+  baseline-out:
+    description: 'Output path when mode is baseline (requires valid Pro license; disabled in Free eval).'
+    required: false
+    default: ''
+  write-summary:
+    description: 'Write HTML-escaped Markdown gate report to GITHUB_STEP_SUMMARY (<= 1 MiB cap).'
+    required: false
+    default: 'true'
+  fail-on-violation:
+    description: 'Exit non-zero when SC-081v3, SPKI pin-drift, or weak crypto violations occur (true or false).'
+    required: false
+    default: 'true'
+  license-key:
+    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team or Enterprise fleet scans (or pass via REVCLAVE_LICENSE_KEY env secret; always masked via ::add-mask::).'
+    required: false
+    default: ''
+  license-file:
+    description: 'Optional path to offline Ed25519 .lic file for air-gapped runners (Team or Enterprise; must stay inside GITHUB_WORKSPACE or RUNNER_TEMP).'
+    required: false
+    default: ''
+  post-pr-comment:
+    description: 'Opt-in sticky PR summary comment (<= 64 KiB). Default false guarantees 0 bytes outbound network egress.'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token used ONLY when post-pr-comment is true (masked immediately via ::add-mask::).'
+    required: false
+    default: ''
+
+outputs:
+  passed:
+    description: 'true when zero policy or pin-drift violations were found; otherwise false.'
+  exit-code:
+    description: 'Deterministic gate exit code: 0 (PASS), 1 (VIOLATION/DRIFT), or 2 (SECURITY/INPUT/LICENSE ERROR).'
+  mode:
+    description: 'Resolved execution mode (single, fleet-scan, pin-check, or baseline).'
+  tier:
+    description: 'Active execution tier (free, demo-eval, team, or enterprise).'
+  scanned-files:
+    description: 'Number of certificate/keystore files scanned.'
+  artifact-count:
+    description: 'Number of public X.509 certificates and CSRs inspected.'
+  violation-count:
+    description: 'Total blocking policy and SPKI pin-drift violations.'
+  warning-count:
+    description: 'Total non-blocking warnings.'
+  primary-pin:
+    description: 'SPKI SHA-256 pin (sha256/...) of the first inspected certificate or CSR.'
+  sarif-file:
+    description: 'Written SARIF v2.1.0 file path, if requested.'
+  junit-file:
+    description: 'Written JUnit XML file path, if requested.'
+  json-file:
+    description: 'Written JSON report file path, if requested.'
+
+runs:
+  using: 'node20'
+  main: 'src/index.mjs'
