@@ -12,8 +12,8 @@ Zero-egress GitHub Marketplace Action (`node20`, `0` external dependencies, `0` 
 | Tier | Licensing Mode & Scope |
 |---|---|
 | **Free Core Action** | `$0` (MIT) -- Single-file `.pem`/`.crt`/`.cer`/`.der`/`.csr` inspection, exact-ms `SC-081v3` (`200d`/`100d`/`47d`) gate, SPKI SHA-256 `primary-pin` output, HTML-escaped Job Summary, plus `<= 10`-file Free directory evaluation (`demo-eval`, read-only) |
-| **Team (Offline `.lic`)** | Optional air-gapped offline Ed25519 `.lic` inside this GitHub Action (`REVCLAVE_LICENSE_KEY` / `license-file`), `0` bytes outbound license telemetry, up to `2,500` files, `.jks`/`.p12` public cert audit, baseline generation, SPKI pin-drift gating, SARIF v2.1.0 & JUnit XML exports |
-| **Enterprise (Offline `.lic`)** | Optional multi-repo org air-gapped Ed25519 `.lic` inside this GitHub Action, `0` bytes outbound license telemetry, up to `5,000` files per run, self-hosted VPC runner support |
+| **Team Annual (Offline `.lic`)** | `$399/yr` -- Shared CLI Pro Team Annual air-gapped offline Ed25519 `.lic` inside this GitHub Action (`REVCLAVE_LICENSE_KEY` / `license-file`), `0` bytes outbound license telemetry, up to `2,500` files, `.jks`/`.p12` public cert audit, baseline generation, SPKI pin-drift gating, SARIF v2.1.0 & JUnit XML exports (`$39/mo` Team Monthly online cache leases do not unlock Action Pro offline mode) |
+| **Enterprise Annual (Offline `.lic`)** | `$999/yr` -- Shared CLI Pro multi-repo org air-gapped Ed25519 `.lic` inside this GitHub Action, `0` bytes outbound license telemetry, up to `5,000` files per run, self-hosted VPC runner support |
 
 Learn more at [certclave.revclamp.com](https://certclave.revclamp.com/).
 
@@ -76,7 +76,6 @@ jobs:
 
       - name: Scan certificates and export SARIF v2.1.0
         uses: lhphong09t2/certclave-github-action@v1
-        continue-on-error: true
         id: scan
         with:
           path: ./certs
@@ -139,10 +138,12 @@ jobs:
 
 ## Deterministic Exit Codes & Outputs
 
+Report artifacts can be written locally via `sarif-file` (SARIF v2.1.0), `junit-file` (XML 1.0 JUnit), and `json-file` (full JSON gate report).
+
 | Exit Code | Meaning |
 |---:|---|
-| `0` | **PASS** - Zero policy violations or SPKI pin drift |
-| `1` | **FAIL** - `SC-081v3` lifetime exceeded (exact raw ms), SPKI pin drift, missing pinned cert, expiry inside `min-days`, weak RSA `<2048`/SHA-1/MD5, or broken chain |
+| `0` | **PASS / ADVISORY** - Zero policy violations or SPKI pin drift, OR advisory mode (`fail-on-violation: 'false'`) where `passed` may be `false` |
+| `1` | **FAIL** - `SC-081v3` lifetime exceeded (exact raw ms), inverted validity range, SPKI pin drift, missing pinned cert, expiry inside `min-days`, duplicate/malformed critical extensions, invalid serial number (`<=0`/empty/negative), weak RSA `<2048`/SHA-1/MD5, or broken chain |
 | `2` | **ERROR** - Private key material refused, invalid/expired license, directory exceeds Free `10`-file eval cap, malformed keystore/ASN.1, or invalid inputs |
 
 ## Local Verification

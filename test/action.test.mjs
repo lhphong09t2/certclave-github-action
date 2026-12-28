@@ -14,10 +14,31 @@ import {
   escapeHtmlMarkdown,
   formatGithubOutputs,
   runGitHubAction,
+  validateGithubApiUrl,
 } from '../lib/action_runner.mjs';
-import { formatSarif } from '../lib/ci_formatters.mjs';
-import { signOfflineLicense } from '../lib/license_engine.mjs';
-import { base64ToBytes } from '../lib/x509_der_parser.mjs';
+import {
+  formatJunitXml,
+  formatSarif,
+  formatTerminal,
+  sanitizeCsvCell,
+} from '../lib/ci_formatters.mjs';
+import { scanFleetDirectory, scanSingleArtifactFile } from '../lib/fleet_scanner.mjs';
+import { loadAndVerifyLicenseFile, signOfflineLicense, verifyOfflineLicense } from '../lib/license_engine.mjs';
+import { buildBaselineManifest, evaluateFleetGate } from '../lib/pin_drift_gate.mjs';
+import {
+  base64ToBytes,
+  buildPinSnippets,
+  diagnoseBundle,
+  escapeMarkdown,
+  extractPemBlocks,
+  inspectDerBytes,
+  isDerPrivateKey,
+  matchesCertificateHostname,
+  normalizeIpAddress,
+  parseAsn1,
+  parsePkcs10CsrDer,
+  parseX509CertificateDer,
+} from '../lib/x509_der_parser.mjs';
 
 function scanStandaloneSanitization(text) {
   const input = String(text ?? '');
@@ -335,6 +356,7 @@ test('Pro fleet + JKS/PKCS#12 + SPKI pin-drift -> SARIF v2.1.0 & JUnit XML 1.0, 
       publicKey: fx.publicKey,
       env: {
         GITHUB_WORKSPACE: fx.workspaceDir,
+        RUNNER_TEMP: fx.tmp,
         INPUT_LICENSE_FILE: fx.licPath,
         INPUT_PATH: 'certs',
         INPUT_MANIFEST: manifestRel,
@@ -1206,4 +1228,932 @@ test('formatSarif scrubs secrets, handles 100 KB unclosed PEM in <50ms, normaliz
   const uris = sarif.runs[0].results.map((r) => r.locations[0].physicalLocation.artifactLocation.uri);
   assert.deepEqual(uris, ['etc/passwd', 'etc/shadow', 'secrets/certs/app.pem']);
   assert.equal(sarif.runs[0].results[0].message.text.includes('[REDACTED:PRIVATE_KEY]'), true);
+});
+
+test('Adversarial PEM linear scanning, malformed critical BasicConstraints refusal, depth truncation honesty, and strict numeric/manifest validation', async () => {
+  const fx = buildActionFixtures();
+  try {
+    const now = new Date('2026-12-25T12:00:00Z');
+    const leafPem = fs.readFileSync(path.join(fx.keysDir, 'leaf.pem'), 'utf8');
+
+    // 1. 521 KB unclosed PEM headers must complete in linear time (<50ms) with warning
+    const bigUnclosed = '-----BEGIN CERTIFICATE-----\nAAAA\n'.repeat(15800);
+    const t0 = performance.now();
+    const unclosedRes = extractPemBlocks(bigUnclosed);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 50, `extractPemBlocks on 521 KB unclosed PEM took ${elapsedMs.toFixed(2)}ms`);
+    assert.equal(unclosedRes.blocks.length, 0);
+    assert.ok(unclosedRes.warnings.some((w) => /unclosed|mismatched/i.test(w)));
+
+    // 2. Trailing truncated block and mismatched BEGIN/END must emit explicit warnings
+    const mixedRes = extractPemBlocks(`${leafPem}\n-----BEGIN CERTIFICATE-----\nMIIB_TRUNCATED\n`);
+    assert.equal(mixedRes.blocks.length, 1);
+    assert.ok(mixedRes.warnings.some((w) => /unclosed|mismatched/i.test(w)));
+    const misRes = extractPemBlocks('-----BEGIN CERTIFICATE-----\nAAAA\n-----END TRUSTED CERTIFICATE-----\n');
+    assert.equal(misRes.blocks.length, 0);
+    assert.ok(misRes.warnings.some((w) => /unclosed|mismatched/i.test(w)));
+
+    // 3. Critical malformed BasicConstraints (OID 2.5.29.19) must record malformedCriticalExtensionOIDs and fail closed in diagnostics/gate
+    const leafDer = Buffer.from(pemToDer(leafPem));
+    const bcOid = Buffer.from([0x06, 0x03, 0x55, 0x1d, 0x13]);
+    const bcIdx = leafDer.indexOf(bcOid);
+    assert.ok(bcIdx > 0, 'Expected BasicConstraints OID in fixture leaf cert');
+    const octetIdx = leafDer.indexOf(0x04, bcIdx + bcOid.length);
+    assert.ok(octetIdx > bcIdx, 'Expected OCTET STRING value in BasicConstraints extension');
+    const corruptedDer = Buffer.from(leafDer);
+    // Corrupt the inner DER SEQUENCE tag (0x30) to an invalid truncated tag so strict extension decoding flags malformed critical OID
+    const innerOffset = octetIdx + 2;
+    corruptedDer[innerOffset] = 0x30;
+    corruptedDer[innerOffset + 1] = 0x7f;
+    const corruptedCert = await parseX509CertificateDer(new Uint8Array(corruptedDer));
+    assert.ok(corruptedCert.malformedCriticalExtensionOIDs.includes('2.5.29.19'));
+    const corruptedDiag = diagnoseBundle([corruptedCert], now);
+    assert.ok(corruptedDiag.findings.some((f) => f.severity === 'critical' && f.code === 'MALFORMED_CRITICAL_EXTENSION'));
+    const badBcPath = path.join(fx.workspaceDir, 'bad_bc.der');
+    fs.writeFileSync(badBcPath, corruptedDer);
+    const badBcAction = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'bad_bc.der', INPUT_TARGET: '100' },
+    });
+    assert.equal(badBcAction.exitCode, 1);
+    assert.match(badBcAction.stdout, /MALFORMED_CRITICAL_EXTENSION/);
+
+    // 4. Directory nesting past MAX_DIR_DEPTH (32) must set truncatedByDepth and exit 2
+    const deepRoot = path.join(fx.workspaceDir, 'deep_tree');
+    let cur = deepRoot;
+    fs.mkdirSync(cur);
+    for (let i = 0; i < 36; i += 1) {
+      cur = path.join(cur, `d${i}`);
+      fs.mkdirSync(cur);
+    }
+    fs.writeFileSync(path.join(cur, 'deep.pem'), leafPem);
+    const deepScan = await scanFleetDirectory(deepRoot, { maxFiles: 100 });
+    assert.equal(deepScan.truncated, true);
+    assert.equal(deepScan.truncatedByDepth, true);
+    assert.ok(deepScan.notices.some((n) => /maximum directory depth/i.test(n)));
+    const deepAction = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'deep_tree', INPUT_TARGET: '100' },
+    });
+    assert.equal(deepAction.exitCode, 2);
+    assert.match(deepAction.stderr, /maximum safe scan depth/i);
+
+    // 5. Strict decimal numeric validation (reject scientific notation / decimal floats)
+    for (const badEnv of [
+      { INPUT_TARGET: '1e2' },
+      { INPUT_TARGET: '0x64' },
+      { INPUT_MIN_DAYS: '14.0' },
+      { INPUT_MIN_DAYS: '1e1' },
+      { INPUT_MAX_FILES: '1e1' },
+      { INPUT_MAX_FILES: '5.0' },
+    ]) {
+      const r = await runGitHubAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'certs/api-fullchain.pem', ...badEnv },
+      });
+      assert.equal(r.exitCode, 2, `Expected exit 2 for ${JSON.stringify(badEnv)}`);
+    }
+
+    // 6. Malformed or duplicate manifest.pins fail closed with exit 2 and never return negative matched counts
+    for (const [label, payload] of [
+      ['null_entry.json', { pins: [null] }],
+      ['empty_obj.json', { pins: [{}] }],
+      ['dup_id.json', { pins: [{ id: 'x[0]', spkiSha256Base64: 'AAAA' }, { id: 'x[0]', spkiSha256Base64: 'BBBB' }] }],
+    ]) {
+      fs.writeFileSync(path.join(fx.workspaceDir, label), JSON.stringify(payload));
+      const r = await runGitHubAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          INPUT_PATH: 'certs/api-fullchain.pem',
+          INPUT_MODE: 'pin-check',
+          INPUT_MANIFEST: label,
+        },
+      });
+      assert.equal(r.exitCode, 2, `Expected exit 2 for manifest ${label}`);
+    }
+
+    const singleScan = await scanFleetDirectory(fx.fleetDir, { maxFiles: 10 });
+    const firstId = singleScan.artifacts[0].artifactId;
+    const dupGate = evaluateFleetGate(singleScan, {
+      targetDays: 100,
+      minDays: 0,
+      nowDate: now,
+      manifest: {
+        pins: [
+          null,
+          { id: firstId, spkiSha256Base64: 'AAAA' },
+          { id: firstId, spkiSha256Base64: 'BBBB' },
+        ],
+      },
+    });
+    assert.equal(dupGate.passed, false);
+    assert.equal(dupGate.pinDrift.matched, 0);
+    assert.equal(dupGate.pinDrift.invalidEntries, 2);
+    assert.ok(dupGate.violations.some((v) => v.ruleId === 'PIN_MANIFEST_INVALID'));
+
+    // 7. Symlinked GITHUB_OUTPUT / GITHUB_STEP_SUMMARY must fail closed without creating outside target
+    const outsideDir = path.join(fx.tmp, 'outside_env_files');
+    fs.mkdirSync(outsideDir);
+    const outTarget = path.join(outsideDir, 'out.txt');
+    const sumTarget = path.join(outsideDir, 'sum.md');
+    const outLink = path.join(fx.tmp, 'link_out.txt');
+    const sumLink = path.join(fx.tmp, 'link_sum.md');
+    fs.symlinkSync(outTarget, outLink);
+    fs.symlinkSync(sumTarget, sumLink);
+    const symEnvRes = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_OUTPUT: outLink,
+        GITHUB_STEP_SUMMARY: sumLink,
+        INPUT_PATH: 'certs/api-fullchain.pem',
+        INPUT_TARGET: '100',
+      },
+    });
+    assert.equal(symEnvRes.exitCode, 2);
+    assert.equal(fs.existsSync(outTarget), false);
+    assert.equal(fs.existsSync(sumTarget), false);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+function buildDerExt(oidBytes, valueBytes, critical = false) {
+  const parts = [makeDerTag(0x06, oidBytes)];
+  if (critical) parts.push(Buffer.from([0x01, 0x01, 0xff]));
+  parts.push(makeDerTag(0x04, valueBytes));
+  return makeDerTag(0x30, Buffer.concat(parts));
+}
+
+function buildSyntheticCertDer({
+  serialRaw = Buffer.from([0x01]),
+  cn = 'api.synth.example',
+  notBefore = '261201000000Z',
+  notAfter = '270201000000Z',
+  extensions = [],
+  primitiveExtTag = false,
+  duplicateExtBlock = false,
+  spkiDer = null,
+}) {
+  const sha256EcdsaOid = Buffer.from([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
+  const sigAlg = makeDerTag(0x30, makeDerTag(0x06, sha256EcdsaOid));
+  const version = makeDerTag(0xa0, Buffer.from([0x02, 0x01, 0x02]));
+  const serial = makeDerTag(0x02, serialRaw);
+  const cnAttr = makeDerTag(
+    0x30,
+    Buffer.concat([makeDerTag(0x06, Buffer.from([0x55, 0x04, 0x03])), makeDerTag(0x0c, Buffer.from(cn, 'utf8'))])
+  );
+  const name = makeDerTag(0x30, makeDerTag(0x31, cnAttr));
+  const validity = makeDerTag(
+    0x30,
+    Buffer.concat([
+      makeDerTag(0x17, Buffer.from(notBefore, 'ascii')),
+      makeDerTag(0x17, Buffer.from(notAfter, 'ascii')),
+    ])
+  );
+  const defaultSpki = makeDerTag(
+    0x30,
+    Buffer.concat([
+      makeDerTag(0x30, makeDerTag(0x06, Buffer.from([0x2b, 0x65, 0x70]))), // Ed25519
+      makeDerTag(0x03, Buffer.concat([Buffer.from([0x00]), Buffer.alloc(32, 0x11)])),
+    ])
+  );
+  const tbsChildren = [version, serial, sigAlg, name, validity, name, spkiDer || defaultSpki];
+  if (extensions.length > 0) {
+    const extSeq = makeDerTag(0x30, Buffer.concat(extensions));
+    tbsChildren.push(makeDerTag(primitiveExtTag ? 0x83 : 0xa3, extSeq));
+    if (duplicateExtBlock) {
+      tbsChildren.push(makeDerTag(0xa3, extSeq));
+    }
+  }
+  const tbs = makeDerTag(0x30, Buffer.concat(tbsChildren));
+  const sigBits = makeDerTag(0x03, Buffer.concat([Buffer.from([0x00]), Buffer.alloc(64, 0x22)]));
+  return new Uint8Array(makeDerTag(0x30, Buffer.concat([tbs, sigAlg, sigBits])));
+}
+
+test('RFC 5280 parity: extension OID tracking, strict DER/[3]/BER 0x80 refusal, serialNumber validation, inverted validity, IPv6 SAN & strict no-CN-fallback', async () => {
+  const now = new Date('2026-12-25T12:00:00Z');
+  const sanOid = Buffer.from([0x55, 0x1d, 0x11]); // 2.5.29.17
+  const bcOid = Buffer.from([0x55, 0x1d, 0x13]); // 2.5.29.19
+  const kuOid = Buffer.from([0x55, 0x1d, 0x0f]); // 2.5.29.15
+  const customOid = Buffer.from([0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x01, 0x01]); // 1.3.6.1.4.1.99999.1.1
+
+  // 1. Unrecognized critical OID + duplicate SAN (second duplicate must not overwrite first) + valid IPv6 SAN
+  const ipv6Bytes = Buffer.from('20010db8000000000000ff0000428329', 'hex');
+  const san1 = makeDerTag(0x30, makeDerTag(0x87, ipv6Bytes));
+  const san2 = makeDerTag(0x30, makeDerTag(0x82, Buffer.from('evil.example.com', 'ascii')));
+  const bcFalse = makeDerTag(0x30, Buffer.alloc(0));
+  const extCertDer = buildSyntheticCertDer({
+    cn: 'legacy-cn.example.com',
+    extensions: [
+      buildDerExt(bcOid, bcFalse, true),
+      buildDerExt(sanOid, san1, false),
+      buildDerExt(sanOid, san2, false),
+      buildDerExt(customOid, Buffer.from([0x04, 0x01, 0xaa]), true),
+    ],
+  });
+  const extCert = await parseX509CertificateDer(extCertDer);
+  assert.ok(extCert.criticalExtensionOIDs.includes('2.5.29.19'));
+  assert.ok(extCert.criticalExtensionOIDs.includes('1.3.6.1.4.1.99999.1.1'));
+  assert.deepEqual(extCert.unrecognizedCriticalExtensionOIDs, ['1.3.6.1.4.1.99999.1.1']);
+  assert.deepEqual(extCert.duplicateExtensionOIDs, ['2.5.29.17']);
+  assert.deepEqual(extCert.sans, ['IP:2001:db8::ff00:42:8329']);
+  assert.equal(extCert.hasSanExtension, true);
+  assert.equal(extCert.publicKey.detail, 'Ed25519 (256-bit)');
+  assert.equal(/-bit-\d+/.test(extCert.publicKey.detail), false);
+  assert.equal(normalizeIpAddress('2001:0db8:0000:0000:0000:ff00:0042:8329'), '2001:db8::ff00:42:8329');
+
+  // Strict RFC 2818/6125 no-CN-fallback whenever ANY SAN extension exists
+  assert.equal(matchesCertificateHostname(extCert, 'legacy-cn.example.com'), false);
+  assert.equal(matchesCertificateHostname(extCert, '2001:0db8:0000:0000:0000:ff00:0042:8329'), true);
+  const ipv6Snippet = buildPinSnippets(extCert);
+  assert.match(ipv6Snippet.curl, /https:\/\/\[2001:db8::ff00:42:8329\]/);
+
+  // Empty SAN extension & Email-only SAN extension MUST forbid CN fallback
+  const emptySanCert = await parseX509CertificateDer(
+    buildSyntheticCertDer({
+      cn: 'api.example.com',
+      extensions: [buildDerExt(sanOid, makeDerTag(0x30, Buffer.alloc(0)), false)],
+    })
+  );
+  assert.equal(emptySanCert.hasSanExtension, true);
+  assert.equal(matchesCertificateHostname(emptySanCert, 'api.example.com'), false);
+  const emailSanCert = await parseX509CertificateDer(
+    buildSyntheticCertDer({
+      cn: 'api.example.com',
+      extensions: [buildDerExt(sanOid, makeDerTag(0x30, makeDerTag(0x81, Buffer.from('sec@example.com', 'utf8'))), false)],
+    })
+  );
+  assert.equal(matchesCertificateHostname(emailSanCert, 'api.example.com'), false);
+  const noSanCert = await parseX509CertificateDer(buildSyntheticCertDer({ cn: 'api.example.com' }));
+  assert.equal(noSanCert.hasSanExtension, false);
+  assert.equal(matchesCertificateHostname(noSanCert, 'api.example.com'), true);
+
+  // Bad IP SAN length (5 bytes) flags malformed critical extension
+  const badIpSan = makeDerTag(0x30, makeDerTag(0x87, Buffer.from([1, 2, 3, 4, 5])));
+  const badIpCert = await parseX509CertificateDer(
+    buildSyntheticCertDer({ extensions: [buildDerExt(sanOid, badIpSan, true)] })
+  );
+  assert.deepEqual(badIpCert.malformedCriticalExtensionOIDs, ['2.5.29.17']);
+
+  // Malformed critical KeyUsage (unused bits = 8)
+  const badKu = Buffer.from([0x03, 0x02, 0x08, 0x80]);
+  const badKuCert = await parseX509CertificateDer(
+    buildSyntheticCertDer({ extensions: [buildDerExt(kuOid, badKu, true)] })
+  );
+  assert.deepEqual(badKuCert.malformedCriticalExtensionOIDs, ['2.5.29.15']);
+
+  const extDiag = diagnoseBundle([extCert], now);
+  assert.ok(extDiag.findings.some((f) => f.severity === 'critical' && f.code === 'DUPLICATE_EXTENSION_OID'));
+  assert.ok(extDiag.findings.some((f) => f.severity === 'warning' && f.code === 'UNRECOGNIZED_CRITICAL_EXTENSION'));
+
+  // Gate surfaces duplicate & unrecognized critical OIDs
+  const gateDup = evaluateFleetGate(
+    {
+      scannedFiles: 1,
+      fileResults: [{ relPath: 'dup.der', format: 'DER', items: [{ artifactId: 'dup.der[0]', relPath: 'dup.der', format: 'DER', alias: null, item: extCert }], findings: extDiag.findings }],
+      notices: [],
+    },
+    { targetDays: 100, minDays: 0, nowDate: now }
+  );
+  assert.equal(gateDup.passed, false);
+  assert.ok(gateDup.violations.some((v) => v.ruleId === 'DUPLICATE_EXTENSION_OID'));
+  assert.ok(gateDup.warnings.some((w) => w.ruleId === 'UNRECOGNIZED_CRITICAL_EXTENSION'));
+
+  // 2. Reject primitive [3], duplicate [3], BER indefinite length 0x80, and non-SET RDN / constructed OCTET STRING
+  const primExtDer = buildSyntheticCertDer({ extensions: [buildDerExt(bcOid, bcFalse, false)], primitiveExtTag: true });
+  await assert.rejects(() => parseX509CertificateDer(primExtDer), /\[3\] tag must be constructed/);
+
+  const dupExtBlockDer = buildSyntheticCertDer({ extensions: [buildDerExt(bcOid, bcFalse, false)], duplicateExtBlock: true });
+  await assert.rejects(() => parseX509CertificateDer(dupExtBlockDer), /Duplicate X\.509 v3 extensions \[3\]/);
+
+  const berIndefCert = new Uint8Array([0x30, 0x80, 0x02, 0x01, 0x01, 0x00, 0x00]);
+  assert.throws(() => parseAsn1(berIndefCert, 0, berIndefCert.length, 0, undefined, { strictDer: true }), /indefinite length/i);
+  await assert.rejects(() => parseX509CertificateDer(berIndefCert), /indefinite length/i);
+  await assert.rejects(() => parsePkcs10CsrDer(berIndefCert), /indefinite length/i);
+
+  // Constructed OCTET STRING extnValue forbidden in strict DER
+  const constructedExt = makeDerTag(0x30, Buffer.concat([makeDerTag(0x06, bcOid), makeDerTag(0x24, bcFalse)]));
+  await assert.rejects(
+    () => parseX509CertificateDer(buildSyntheticCertDer({ extensions: [constructedExt] })),
+    /primitive OCTET STRING/
+  );
+
+  // 3. Serial number validation (RFC 5280 Section 4.1.2.2)
+  const serialCases = [
+    { name: 'empty', raw: Buffer.alloc(0), expectCrit: true, prop: 'isEmpty' },
+    { name: 'zero', raw: Buffer.from([0x00]), expectCrit: true, prop: 'isZero' },
+    { name: 'negative', raw: Buffer.from([0x80]), expectCrit: true, prop: 'isNegative' },
+    { name: 'over20', raw: Buffer.alloc(21, 0x01), expectWarn: true, prop: 'over20Octets' },
+    { name: 'nonMinimal', raw: Buffer.from([0x00, 0x01]), expectWarn: true, prop: 'nonMinimal' },
+  ];
+  for (const sc of serialCases) {
+    const c = await parseX509CertificateDer(buildSyntheticCertDer({ serialRaw: sc.raw }));
+    assert.equal(c.serialMeta[sc.prop], true, `Expected serialMeta.${sc.prop} for ${sc.name}`);
+    const d = diagnoseBundle([c], now);
+    if (sc.expectCrit) {
+      assert.ok(d.findings.some((f) => f.severity === 'critical' && f.code === 'INVALID_SERIAL_NUMBER'), sc.name);
+    }
+    if (sc.expectWarn) {
+      assert.ok(d.findings.some((f) => f.severity === 'warning' && f.code === 'INVALID_SERIAL_NUMBER'), sc.name);
+    }
+  }
+  // Valid positive 20-octet MSB-set serial with leading 0x00 (21 raw bytes) MUST pass cleanly
+  const valid20Msb = Buffer.concat([Buffer.from([0x00, 0x80]), Buffer.alloc(19, 0x55)]);
+  const okSerialCert = await parseX509CertificateDer(buildSyntheticCertDer({ serialRaw: valid20Msb }));
+  assert.equal(okSerialCert.serialMeta.isNegative, false);
+  assert.equal(okSerialCert.serialMeta.over20Octets, false);
+  assert.equal(okSerialCert.serialMeta.nonMinimal, false);
+  assert.equal(okSerialCert.serialMeta.byteLength, 20);
+  assert.equal(okSerialCert.serialMeta.rawByteLength, 21);
+  assert.equal(diagnoseBundle([okSerialCert], now).findings.some((f) => f.code === 'INVALID_SERIAL_NUMBER'), false);
+
+  // 4. Inverted validity (notAfter < notBefore) MUST emit INVALID_VALIDITY_RANGE and NOT SC081/LIFETIME_OVER_398D
+  const invCert = await parseX509CertificateDer(
+    buildSyntheticCertDer({ notBefore: '270501000000Z', notAfter: '260101000000Z' })
+  );
+  assert.ok(invCert.validity.lifetimeMs < 0);
+  const invDiag = diagnoseBundle([invCert], now);
+  assert.ok(invDiag.findings.some((f) => f.severity === 'critical' && f.code === 'INVALID_VALIDITY_RANGE'));
+  assert.equal(invDiag.findings.some((f) => f.code === 'LIFETIME_OVER_398D'), false);
+  const invGate = evaluateFleetGate(
+    {
+      scannedFiles: 1,
+      fileResults: [{ relPath: 'inv.der', format: 'DER', items: [{ artifactId: 'inv.der[0]', relPath: 'inv.der', format: 'DER', alias: null, item: invCert }], findings: invDiag.findings }],
+      notices: [],
+    },
+    { targetDays: 47, minDays: 0, nowDate: now }
+  );
+  assert.ok(invGate.violations.some((v) => v.ruleId === 'INVALID_VALIDITY_RANGE'));
+  assert.equal(invGate.violations.some((v) => v.ruleId === 'SC081_LIFETIME_EXCEEDED'), false);
+});
+
+test('Adversarial private-key smuggling (mislabelled PEM/JKS/PKCS#12), JKS 64-bit timestamp bounds, bounded symlink refusals, percent-encoded SARIF URI scrub, OWASP CSV & U+2028/U+2029 MD normalization', async () => {
+  const fx = buildActionFixtures();
+  try {
+    const now = new Date('2026-12-25T12:00:00Z');
+    const pkcs8Der = execFileSync(
+      'openssl',
+      ['pkcs8', '-topk8', '-nocrypt', '-in', 'leaf.key', '-outform', 'DER'],
+      { cwd: fx.keysDir }
+    );
+    const pkcs8B64 = pkcs8Der.toString('base64').match(/.{1,64}/g).join('\n');
+
+    // 1. Mislabelled PEM wrapping base64 DER private key -> PRIVATE_KEY_REFUSED (exit 2, zero key echo)
+    const mislabelledPath = path.join(fx.workspaceDir, 'fake_cert.pem');
+    const keyMarker = pkcs8B64.split('\n')[1].slice(0, 20);
+    fs.writeFileSync(mislabelledPath, `-----BEGIN CERTIFICATE-----\n${pkcs8B64}\n-----END CERTIFICATE-----\n`);
+    const misRes = await scanSingleArtifactFile(mislabelledPath, 'fake_cert.pem', '.pem', fs.statSync(mislabelledPath).size, { nowDate: now });
+    assert.equal(misRes.ok, false);
+    assert.equal(misRes.errorCode, 'PRIVATE_KEY_REFUSED');
+    assert.equal(misRes.error.includes(keyMarker), false);
+    await assert.rejects(() => inspectDerBytes(new Uint8Array(pkcs8Der)), (err) => err?.code === 'PRIVATE_KEY_REFUSED');
+
+    // 2. Crafted 9-INTEGER ASN.1 SEQUENCE with 10-byte version int must return false in isDerPrivateKey without throwing
+    const hugeVerSeq = new Uint8Array(
+      makeDerTag(
+        0x30,
+        Buffer.concat([
+          makeDerTag(0x02, Buffer.alloc(10, 0x01)),
+          ...Array.from({ length: 8 }, () => makeDerTag(0x02, Buffer.from([0x05]))),
+        ])
+      )
+    );
+    assert.equal(isDerPrivateKey(hugeVerSeq), false);
+
+    // 3. JKS with DER private key inside trustedCertEntry -> PRIVATE_KEY_REFUSED (pre-alloc zero-copy refusal)
+    const evilJks = buildBinaryJks({
+      version: 2,
+      entries: [{ tag: 2, alias: 'smuggled', certDer: pkcs8Der }],
+    });
+    const evilJksPath = path.join(fx.workspaceDir, 'evil.jks');
+    fs.writeFileSync(evilJksPath, evilJks);
+    const evilJksRes = await scanSingleArtifactFile(evilJksPath, 'evil.jks', '.jks', evilJks.length, { nowDate: now });
+    assert.equal(evilJksRes.ok, false);
+    assert.equal(evilJksRes.errorCode, 'PRIVATE_KEY_REFUSED');
+
+    // 4. JKS with overflowing 64-bit timestamp -> KEYSTORE_PARSE_ERROR
+    const badTsJks = Buffer.from(
+      buildBinaryJks({
+        version: 2,
+        entries: [{ tag: 2, alias: 'badts', certDer: pemToDer(fs.readFileSync(path.join(fx.keysDir, 'leaf.pem'), 'utf8')) }],
+      })
+    );
+    // Offset: 4(magic) + 4(version) + 4(count) + 4(tag) + 2(aliasLen) + 5('badts') = 23
+    badTsJks.writeBigInt64BE(0x7fffffffffffffffn, 23);
+    const badTsPath = path.join(fx.workspaceDir, 'bad_ts.jks');
+    fs.writeFileSync(badTsPath, badTsJks);
+    const badTsRes = await scanSingleArtifactFile(badTsPath, 'bad_ts.jks', '.jks', badTsJks.length, { nowDate: now });
+    assert.equal(badTsRes.ok, false);
+    assert.equal(badTsRes.errorCode, 'KEYSTORE_PARSE_ERROR');
+    assert.match(badTsRes.error, /timestamp/i);
+
+    // 5. PKCS#12 embedding DER private key inside certBag -> PRIVATE_KEY_REFUSED
+    const oidData = Buffer.from([0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01]);
+    const oidCertBag = Buffer.from([0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x03]);
+    const oidX509 = Buffer.from([0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01]);
+    const certBagSeq = makeDerTag(0x30, Buffer.concat([oidX509, makeDerTag(0xa0, makeDerTag(0x04, pkcs8Der))]));
+    const safeBag = makeDerTag(0x30, Buffer.concat([oidCertBag, makeDerTag(0xa0, certBagSeq)]));
+    const safeContents = makeDerTag(0x30, safeBag);
+    const innerCi = makeDerTag(0x30, Buffer.concat([oidData, makeDerTag(0xa0, makeDerTag(0x04, safeContents))]));
+    const authSafe = makeDerTag(0x30, Buffer.concat([oidData, makeDerTag(0xa0, makeDerTag(0x04, makeDerTag(0x30, innerCi)))]));
+    const evilP12 = makeDerTag(0x30, Buffer.concat([Buffer.from([0x02, 0x01, 0x03]), authSafe]));
+    const evilP12Path = path.join(fx.workspaceDir, 'evil.p12');
+    fs.writeFileSync(evilP12Path, evilP12);
+    const evilP12Res = await scanSingleArtifactFile(evilP12Path, 'evil.p12', '.p12', evilP12.length, { nowDate: now });
+    assert.equal(evilP12Res.ok, false);
+    assert.equal(evilP12Res.errorCode, 'PRIVATE_KEY_REFUSED');
+
+    // 6. Direct symlink refusal on scanSingleArtifactFile and loadAndVerifyLicenseFile
+    const directSym = path.join(fx.workspaceDir, 'sym_leaf.pem');
+    fs.symlinkSync(path.join(fx.keysDir, 'leaf.pem'), directSym);
+    const symScan = await scanSingleArtifactFile(directSym, 'sym_leaf.pem', '.pem', 500, { nowDate: now });
+    assert.equal(symScan.ok, false);
+    assert.equal(symScan.errorCode, 'SYMLINK_REFUSED');
+    const symLic = loadAndVerifyLicenseFile(directSym, { nowDate: now });
+    assert.equal(symLic.valid, false);
+    assert.equal(symLic.status, 'UNREADABLE_FILE');
+
+    // 7. Percent-encoded traversal & file:// URI scrubbing in formatSarif
+    const travSarif = JSON.parse(
+      formatSarif({
+        violations: [
+          { ruleId: 'PIN_MANIFEST_INVALID', severity: 'error', artifactId: 'a', subjectCn: 'c', file: '%2e%2e/%2e%2e/etc/passwd', message: 'bad' },
+          { ruleId: 'INVALID_SERIAL_NUMBER', severity: 'error', artifactId: 'b', subjectCn: 'c', file: 'file:///etc/hosts', message: 'bad' },
+          { ruleId: 'EXPIRED', severity: 'error', artifactId: 'd', subjectCn: 'c', file: 'foo/..%2fbar.pem', message: 'bad' },
+        ],
+        warnings: [],
+      })
+    );
+    const travUris = travSarif.runs[0].results.map((r) => r.locations[0].physicalLocation.artifactLocation.uri);
+    assert.deepEqual(travUris, ['etc/passwd', 'etc/hosts', 'foo/bar.pem']);
+
+    // 8. Expanded OWASP CSV formula neutralization (pure 7-bit ASCII escapes)
+    const formulaSamples = [
+      '=1+1',
+      '+cmd',
+      '-2+3',
+      '@SUM(A1)',
+      '\t=1',
+      '\r=1',
+      '\n=1',
+      '   =1+1',
+      '\u22121',
+      '\uFE621',
+      '\uFE631',
+      '\uFE661',
+      '\uFE6Buser',
+      '\uFF1D1+1',
+      '\uFF0B1',
+      '\uFF0D1',
+      '\uFF20SUM',
+      '\u00AD=1+1',
+      '\u034F+1',
+      '\u180E-1',
+      '\u200B@SUM(A1)',
+      '\u202E=1+1',
+      '\uFEFF\u00AD \uFF1D1',
+    ];
+    for (const sample of formulaSamples) {
+      assert.equal(sanitizeCsvCell(sample), `'${sample}`, `CSV trigger not neutralized for ${JSON.stringify(sample)}`);
+    }
+    assert.equal(sanitizeCsvCell('api.example.com'), 'api.example.com');
+
+    // 9. Unicode U+2028 / U+2029 normalization in Markdown, HTML-Markdown, and Terminal output
+    const sepInput = 'line1\u2028line2\u2029line3';
+    assert.equal(/[\u2028\u2029]/.test(escapeMarkdown(sepInput)), false);
+    assert.equal(/[\u2028\u2029]/.test(escapeHtmlMarkdown(sepInput)), false);
+    const termOut = formatTerminal({
+      passed: true,
+      targetDays: 100,
+      phase: 'Phase 2',
+      minDays: 14,
+      scannedFiles: 1,
+      artifactCount: 1,
+      inventory: [{ artifactId: 'a', format: 'PEM', role: 'Leaf', subjectCn: sepInput, lifetimeDays: 90, daysRemaining: 60, pin: 'sha256/x', status: 'PASS' }],
+      violations: [],
+      warnings: [],
+    });
+    assert.equal(/[\u2028\u2029]/.test(termOut), false);
+
+    // 10. Repeated unclosed PEM warnings stay bounded
+    const repeatUnclosed = '-----BEGIN UNKNOWN-----\nAAAA\n'.repeat(2000);
+    const repRes = extractPemBlocks(repeatUnclosed);
+    assert.equal(repRes.blocks.length, 0);
+    assert.equal(repRes.warnings.length, 1);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Invalid clock fails closed across license, pin-drift, bundle diagnosis, and action runner; GitHub API enforces bounded stream reads, opaqueredirect refusal, and upsert body cancel', async () => {
+  const fx = buildActionFixtures();
+  try {
+    const invalidDate = new Date('invalid');
+    const kp = crypto.generateKeyPairSync('ed25519');
+    const expiredLic = signOfflineLicense(
+      {
+        licenseId: 'lic-expired-clock',
+        plan: 'team',
+        org: 'Clock Test Org',
+        seats: 5,
+        issuedAt: '2025-01-01T00:00:00Z',
+        expiresAt: '2025-06-01T00:00:00Z',
+        graceDays: 0,
+        keyId: 'k1',
+      },
+      kp.privateKey
+    );
+
+    // 1. Invalid Date must fail closed in verifyOfflineLicense instead of passing expired license as VALID
+    const licRes = verifyOfflineLicense(expiredLic, {
+      nowDate: invalidDate,
+      publicKey: kp.publicKey,
+    });
+    assert.equal(licRes.valid, false);
+    assert.equal(licRes.status, 'INVALID_CLOCK');
+
+    // 2. Invalid Date must fail closed in buildBaselineManifest, evaluateFleetGate, and diagnoseBundle
+    const emptyScan = { scannedFiles: 0, fileResults: [], notices: [] };
+    assert.throws(() => buildBaselineManifest(emptyScan, { nowDate: invalidDate }), /Invalid evaluation clock timestamp/i);
+    assert.throws(
+      () => evaluateFleetGate(emptyScan, { targetDays: 100, minDays: 14, nowDate: invalidDate }),
+      /Invalid evaluation clock timestamp/i
+    );
+    assert.throws(() => diagnoseBundle([], invalidDate), /Invalid evaluation clock timestamp/i);
+
+    // 3. Invalid Date must fail closed with exit 2 in runGitHubAction
+    const badClockRun = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: invalidDate,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: 'certs/api-fullchain.pem',
+      },
+    });
+    assert.equal(badClockRun.exitCode, 2);
+    assert.match(badClockRun.stderr, /Invalid evaluation clock timestamp/i);
+
+    const validNow = new Date('2026-12-25T12:00:00Z');
+    const basePrEnv = {
+      GITHUB_WORKSPACE: fx.workspaceDir,
+      INPUT_PATH: 'certs/api-fullchain.pem',
+      INPUT_TARGET: '100',
+      INPUT_MIN_DAYS: '0',
+      'INPUT_POST-PR-COMMENT': 'true',
+      'INPUT_GITHUB-TOKEN': 'ghp_testtoken1234567890',
+      GITHUB_REPOSITORY: 'org/repo',
+      GITHUB_REF: 'refs/pull/42/merge',
+      GITHUB_API_URL: 'https://api.github.com',
+    };
+
+    // 4. Oversized PR comments GET stream (> 2 MiB) cancels stream cleanly and skips POST/PATCH write
+    let oversizedCanceled = false;
+    let oversizedCalls = 0;
+    const oversizedRun = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: validNow,
+      env: basePrEnv,
+      fetchImpl: async () => {
+        oversizedCalls += 1;
+        const chunk = new Uint8Array(512 * 1024);
+        let sent = 0;
+        const stream = new ReadableStream({
+          pull(controller) {
+            if (sent < 6) {
+              sent += 1;
+              controller.enqueue(chunk);
+            } else {
+              controller.close();
+            }
+          },
+          cancel() {
+            oversizedCanceled = true;
+          },
+        });
+        return {
+          status: 200,
+          type: 'basic',
+          headers: { get: () => '' },
+          body: stream,
+        };
+      },
+    });
+    assert.equal(oversizedCalls, 1);
+    assert.equal(oversizedCanceled, true);
+    assert.match(oversizedRun.stdout, /exceeded/i);
+
+    // 5. opaqueredirect response is blocked immediately in 1 attempt, body canceled, no comment write
+    let redirectCanceled = false;
+    let redirectCalls = 0;
+    const redirectRun = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: validNow,
+      env: basePrEnv,
+      fetchImpl: async () => {
+        redirectCalls += 1;
+        return {
+          status: 200,
+          type: 'opaqueredirect',
+          headers: { get: () => '' },
+          body: {
+            async cancel() {
+              redirectCanceled = true;
+            },
+          },
+        };
+      },
+    });
+    assert.equal(redirectCalls, 1);
+    assert.equal(redirectCanceled, true);
+    assert.match(redirectRun.stdout, /redirect blocked/i);
+
+    // 6. Successful POST upsert cancels response body once
+    let writeBodyCanceled = 0;
+    const calls = [];
+    const okUpsertRun = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: validNow,
+      env: basePrEnv,
+      fetchImpl: async (url, init) => {
+        calls.push({ url, method: init?.method });
+        if (init?.method === 'GET') {
+          return {
+            status: 200,
+            type: 'basic',
+            headers: { get: () => '' },
+            text: async () => '[]',
+          };
+        }
+        return {
+          status: 201,
+          type: 'basic',
+          headers: { get: () => '' },
+          body: {
+            async cancel() {
+              writeBodyCanceled += 1;
+            },
+          },
+        };
+      },
+    });
+    assert.equal(okUpsertRun.exitCode, 0, okUpsertRun.stderr || okUpsertRun.stdout);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(writeBodyCanceled, 1);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('validateGithubApiUrl enforces IPv6 Global Unicast 2000::/3 allowlist and raw path traversal refusal', () => {
+  for (const badUrl of [
+    'https://[::127.0.0.1]',
+    'https://[::169.254.169.254]',
+    'https://[100::1]',
+    'https://[2002:7f00:0001::1]',
+    'https://[2001:db8::1]',
+    'https://api.github.com/repos/../admin',
+    'https://api.github.com/repos/%2e%2e/admin',
+  ]) {
+    assert.equal(validateGithubApiUrl(badUrl).ok, false, `Expected reject for ${badUrl}`);
+  }
+  assert.equal(validateGithubApiUrl('https://api.github.com').ok, true);
+});
+
+test('skipped empty files report scannedFiles=0 and os.tmpdir is omitted when GITHUB_WORKSPACE is set', async () => {
+  const fx = buildActionFixtures();
+  try {
+    const emptyCert = path.join(fx.workspaceDir, 'empty.pem');
+    fs.writeFileSync(emptyCert, '');
+    const emptyDir = path.join(fx.workspaceDir, 'empty_only_dir');
+    fs.mkdirSync(emptyDir, { recursive: true });
+    fs.writeFileSync(path.join(emptyDir, 'empty.pem'), '');
+
+    const singleEmpty = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: new Date('2026-12-25T12:00:00Z'),
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: 'empty.pem',
+      },
+    });
+    assert.equal(singleEmpty.exitCode, 2, singleEmpty.stderr || singleEmpty.stdout);
+    assert.equal(singleEmpty.outputs.passed, 'false');
+    assert.match(singleEmpty.stderr, /empty \(0 bytes\)/i);
+
+    const dirEmptyRun = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: new Date('2026-12-25T12:00:00Z'),
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: 'empty_only_dir',
+      },
+    });
+    assert.equal(dirEmptyRun.exitCode, 2);
+    assert.equal(dirEmptyRun.outputs.passed, 'false');
+    assert.match(dirEmptyRun.stderr, /empty \(0 bytes\)/i);
+
+    const unmatchedGlobRun = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: new Date('2026-12-25T12:00:00Z'),
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: 'certs',
+        INPUT_GLOB: '*.doesnotmatch',
+      },
+    });
+    assert.equal(unmatchedGlobRun.exitCode, 2);
+    assert.equal(unmatchedGlobRun.outputs.passed, 'false');
+    assert.equal(unmatchedGlobRun.outputs['scanned-files'], '0');
+    assert.equal(unmatchedGlobRun.outputs['artifact-count'], '0');
+
+    const dirEmpty = await scanFleetDirectory(emptyDir, { nowDate: new Date('2026-12-25T12:00:00Z') });
+    assert.equal(dirEmpty.ok, false);
+    assert.equal(dirEmpty.exitCode, 2);
+    assert.equal(dirEmpty.errorCode, 'EMPTY_CERTIFICATE_FILE');
+
+    // Mixed fleet containing valid cert + 0-byte cert must fail closed (never vacuous pass).
+    const mixedDir = path.join(fx.workspaceDir, 'mixed_empty_dir');
+    fs.mkdirSync(mixedDir, { recursive: true });
+    const validPem = fs.readFileSync(path.join(fx.workspaceDir, 'certs', 'api-fullchain.pem'), 'utf8');
+    fs.writeFileSync(path.join(mixedDir, 'valid.pem'), validPem);
+    fs.writeFileSync(path.join(mixedDir, 'empty.pem'), '');
+    const mixedRun = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: new Date('2026-12-25T12:00:00Z'),
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: 'mixed_empty_dir',
+      },
+    });
+    assert.equal(mixedRun.exitCode, 2);
+    assert.equal(mixedRun.outputs.passed, 'false');
+
+    // Glob ** matches zero-or-more path segments (root + nested files).
+    const globDir = path.join(fx.workspaceDir, 'glob_tree');
+    fs.mkdirSync(path.join(globDir, 'certs', 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(globDir, 'root.pem'), validPem);
+    fs.writeFileSync(path.join(globDir, 'certs', 'api.pem'), validPem);
+    fs.writeFileSync(path.join(globDir, 'certs', 'sub', 'deep.pem'), validPem);
+
+    const anyPemScan = await scanFleetDirectory(globDir, { glob: '**/*.pem', nowDate: new Date('2026-12-25T12:00:00Z') });
+    assert.equal(anyPemScan.ok, true);
+    assert.equal(anyPemScan.scannedFiles, 3);
+    assert.deepEqual(
+      anyPemScan.fileResults.map((r) => r.relPath).sort(),
+      ['certs/api.pem', 'certs/sub/deep.pem', 'root.pem']
+    );
+
+    const certsPemScan = await scanFleetDirectory(globDir, { glob: 'certs/**/*.pem', nowDate: new Date('2026-12-25T12:00:00Z') });
+    assert.equal(certsPemScan.ok, true);
+    assert.equal(certsPemScan.scannedFiles, 2);
+    assert.deepEqual(
+      certsPemScan.fileResults.map((r) => r.relPath).sort(),
+      ['certs/api.pem', 'certs/sub/deep.pem']
+    );
+
+    // Absolute file under os.tmpdir() outside GITHUB_WORKSPACE (without RUNNER_TEMP) must fail closed
+    const outsideRun = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: new Date('2026-12-25T12:00:00Z'),
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: fx.licPath,
+      },
+    });
+    assert.equal(outsideRun.exitCode, 2);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Pro tier fails closed on truncated fleet scan unless partial max-files is explicitly requested', async () => {
+  const fx = buildActionFixtures();
+  const now = new Date('2026-12-25T12:00:00Z');
+  try {
+    const validPem = fs.readFileSync(path.join(fx.workspaceDir, 'certs', 'api-fullchain.pem'), 'utf8');
+    const proCapDir = path.join(fx.workspaceDir, 'pro_fleet_1001');
+    fs.mkdirSync(proCapDir);
+    for (let i = 1; i <= 1001; i += 1) {
+      fs.writeFileSync(path.join(proCapDir, `svc_${i}.pem`), validPem);
+    }
+    const proTruncDefault = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        INPUT_PATH: 'pro_fleet_1001',
+        INPUT_TARGET: '100',
+      },
+    });
+    assert.equal(proTruncDefault.exitCode, 2, 'Pro fleet hitting default 1000-file cap without partial max-files must exit 2');
+    assert.match(proTruncDefault.stderr, /incomplete/i);
+
+    const proPartialOptIn = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        INPUT_PATH: 'pro_fleet_1001',
+        INPUT_TARGET: '100',
+        'INPUT_MAX-FILES': '5',
+      },
+    });
+    assert.equal(proPartialOptIn.exitCode, 0, proPartialOptIn.stderr || proPartialOptIn.stdout);
+
+    const proClean = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        INPUT_PATH: 'certs',
+        INPUT_TARGET: '100',
+      },
+    });
+    assert.equal(proClean.exitCode, 0, proClean.stderr || proClean.stdout);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('CA/B Forum BR 1.6.4 and 6.3.2 inclusive +1000ms validity span across parser and SC-081v3 gate', async () => {
+  const formatUtcTime = (ms) => {
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    return (
+      String(d.getUTCFullYear()).slice(-2) +
+      pad(d.getUTCMonth() + 1) +
+      pad(d.getUTCDate()) +
+      pad(d.getUTCHours()) +
+      pad(d.getUTCMinutes()) +
+      pad(d.getUTCSeconds()) +
+      'Z'
+    );
+  };
+  const MS_DAY = 86400000;
+  const startMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const evalClock = new Date('2026-12-25T12:00:00Z');
+
+  const evalLeaf = async (endDeltaMs, targetDays, label) => {
+    const der = buildSyntheticCertDer({
+      cn: `${label}.synth.example`,
+      notBefore: formatUtcTime(startMs),
+      notAfter: formatUtcTime(startMs + endDeltaMs),
+    });
+    const parsed = await parseX509CertificateDer(der, 0);
+    const gate = evaluateFleetGate(
+      {
+        scannedFiles: 1,
+        fileResults: [
+          {
+            relPath: `${label}.der`,
+            format: 'DER',
+            items: [{ artifactId: `${label}.der[0]`, relPath: `${label}.der`, format: 'DER', alias: null, item: parsed }],
+            findings: diagnoseBundle([parsed], evalClock).findings,
+          },
+        ],
+        notices: [],
+      },
+      { targetDays, minDays: 0, nowDate: evalClock }
+    );
+    return { parsed, gate };
+  };
+
+  // 100d boundaries
+  const r100Minus = await evalLeaf(100 * MS_DAY - 1000, 100, 'd100m1');
+  const r100Exact = await evalLeaf(100 * MS_DAY, 100, 'd100eq');
+  const r100Plus = await evalLeaf(100 * MS_DAY + 1000, 100, 'd100p1');
+  assert.equal(r100Minus.parsed.validity.lifetimeMs, 100 * MS_DAY);
+  assert.equal(r100Exact.parsed.validity.lifetimeMs, 100 * MS_DAY + 1000);
+  assert.equal(r100Plus.parsed.validity.lifetimeMs, 100 * MS_DAY + 2000);
+  assert.equal(r100Minus.gate.violations.some((v) => v.ruleId === 'SC081_LIFETIME_EXCEEDED'), false);
+  assert.equal(r100Exact.gate.violations.some((v) => v.ruleId === 'SC081_LIFETIME_EXCEEDED'), true);
+  assert.equal(r100Plus.gate.violations.some((v) => v.ruleId === 'SC081_LIFETIME_EXCEEDED'), true);
+  assert.equal(r100Minus.gate.inventory[0].lifetimeMs, 100 * MS_DAY);
+  assert.equal(r100Exact.gate.inventory[0].lifetimeMs, 100 * MS_DAY + 1000);
+
+  // 200d boundaries
+  const r200Minus = await evalLeaf(200 * MS_DAY - 1000, 200, 'd200m1');
+  const r200Exact = await evalLeaf(200 * MS_DAY, 200, 'd200eq');
+  assert.equal(r200Minus.gate.violations.some((v) => v.ruleId === 'SC081_LIFETIME_EXCEEDED'), false);
+  assert.equal(r200Exact.gate.violations.some((v) => v.ruleId === 'SC081_LIFETIME_EXCEEDED'), true);
+
+  // Negative delta (notAfter < notBefore) must still report INVALID_VALIDITY_RANGE and never SC081
+  const rInv = await evalLeaf(-1000, 100, 'inv1s');
+  assert.equal(rInv.parsed.validity.lifetimeMs, -1000);
+  assert.equal(rInv.gate.violations.some((v) => v.ruleId === 'INVALID_VALIDITY_RANGE'), true);
+  assert.equal(rInv.gate.violations.some((v) => v.ruleId === 'SC081_LIFETIME_EXCEEDED'), false);
 });

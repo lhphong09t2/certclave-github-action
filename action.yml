@@ -62,11 +62,11 @@ inputs:
     required: false
     default: 'true'
   license-key:
-    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team or Enterprise fleet scans (or pass via REVCLAVE_LICENSE_KEY env secret; always masked via ::add-mask::).'
+    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team Annual ($399/yr) or Enterprise Annual ($999/yr) fleet scans (Team Monthly $39/mo online cache leases do not unlock Action Pro offline mode; or pass via REVCLAVE_LICENSE_KEY env secret; always masked via ::add-mask::).'
     required: false
     default: ''
   license-file:
-    description: 'Optional path to offline Ed25519 .lic file for air-gapped runners (Team or Enterprise; must stay inside GITHUB_WORKSPACE or RUNNER_TEMP).'
+    description: 'Optional path to offline Ed25519 .lic file for air-gapped runners (Team Annual $399/yr or Enterprise Annual $999/yr only; Team Monthly $39/mo online cache leases are not supported; must stay inside GITHUB_WORKSPACE or RUNNER_TEMP).'
     required: false
     default: ''
   post-pr-comment:
@@ -82,7 +82,7 @@ outputs:
   passed:
     description: 'true when zero policy or pin-drift violations were found; otherwise false.'
   exit-code:
-    description: 'Deterministic gate exit code: 0 (PASS), 1 (VIOLATION/DRIFT), or 2 (SECURITY/INPUT/LICENSE ERROR).'
+    description: 'Deterministic gate exit code: 0 (PASS, or advisory mode when fail-on-violation=false with passed=false), 1 (VIOLATION/DRIFT), or 2 (SECURITY/INPUT/LICENSE ERROR).'
   mode:
     description: 'Resolved execution mode (single, fleet-scan, pin-check, or baseline).'
   tier:
