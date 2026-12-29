@@ -1,6 +1,6 @@
 {
   "name": "@revclamp/certclave-github-action",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Zero-egress GitHub Action for X.509/CSR/JKS/PKCS#12 CA/B Forum SC-081v3 and SPKI pin-drift CI gates.",
   "type": "module",
   "main": "./src/index.mjs",
