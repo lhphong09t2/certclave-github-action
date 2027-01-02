@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ACTION_VERSION } from '../lib/action_runner.mjs';
+import { formatSarif } from '../lib/ci_formatters.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -46,21 +48,38 @@ function parseActionYml(yml) {
 test('executable docs contract: action.yml inputs, defaults, outputs, and entrypoint match runtime', () => {
   const pkg = JSON.parse(readRel('package.json'));
   assert.match(pkg.scripts.test, /test\/\*\.test\.mjs/, 'npm test must include test/*.test.mjs');
+  assert.equal(ACTION_VERSION, pkg.version, 'ACTION_VERSION must match package.json version');
+  const defaultSarif = JSON.parse(formatSarif({ violations: [], warnings: [] }));
+  assert.equal(
+    defaultSarif.runs[0].tool.driver.version,
+    pkg.version,
+    'formatSarif default toolVersion must match package.json version'
+  );
+  assert.equal(
+    defaultSarif.runs[0].tool.driver.informationUri,
+    'https://certclave-cli.revclamp.com/',
+    'SARIF driver.informationUri must point to CertClave CLI/Action storefront'
+  );
+  assert.equal(pkg.homepage, 'https://certclave-cli.revclamp.com/');
 
   const yml = parseActionYml(readRel('action.yml'));
+  assert.equal(yml.inputs.length, 18, 'Expected 18 action.yml inputs');
+  assert.equal(yml.outputs.length, 12, 'Expected 12 action.yml outputs');
   assert.ok(yml.mainEntry && fs.existsSync(path.join(rootDir, yml.mainEntry)), `Missing runs.main: ${yml.mainEntry}`);
   assert.equal(yml.defaults['post-pr-comment'], 'false', 'post-pr-comment must default to false (zero egress)');
 
   const runtimeSrc = collectJsFiles(['lib', 'src']).map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+  const readme = readRel('README.md');
   for (const input of yml.inputs) {
     const envName = `INPUT_${input.toUpperCase().replace(/-/g, '_')}`;
     assert.ok(runtimeSrc.includes(input) || runtimeSrc.includes(envName), `Unused action.yml input: ${input}`);
+    assert.ok(readme.includes(`\`${input}\``), `README.md missing documented input: ${input}`);
   }
   for (const output of yml.outputs) {
     assert.ok(runtimeSrc.includes(output), `Unused action.yml output: ${output}`);
+    assert.ok(readme.includes(`\`${output}\``), `README.md missing documented output: ${output}`);
   }
 
-  const readme = readRel('README.md');
   const withBlocks = [...readme.matchAll(/with:\n((?:[ \t]+[a-z0-9-]+:.*\n)+)/g)];
   for (const b of withBlocks) {
     for (const km of b[1].matchAll(/^[ \t]+([a-z0-9-]+):/gm)) {
@@ -104,8 +123,15 @@ test('executable docs contract: exit codes, format flags, free-tier cap, and zer
   assert.ok(/0 bytes|zero[- ]egress/i.test(ymlRaw), 'action.yml must state zero-egress default');
   assert.ok(/zero[- ]egress/i.test(readme), 'README.md must state zero-egress default');
 
-  for (const token of ['$399/yr', '$999/yr', 'https://certclave.revclamp.com/']) {
+  for (const token of ['$399/yr', '$999/yr', 'https://certclave-cli.revclamp.com/']) {
     assert.ok(readme.includes(token), `README.md missing canonical pricing/link token: ${token}`);
     assert.ok(commercial.includes(token), `COMMERCIAL.md missing canonical pricing/link token: ${token}`);
+  }
+  for (const relFile of ['package.json', 'COMMERCIAL.md', 'lib/action_runner.mjs', 'lib/license_engine.mjs', 'lib/ci_formatters.mjs']) {
+    assert.equal(
+      readRel(relFile).includes('https://certclave.revclamp.com/'),
+      false,
+      `${relFile} must not reference retired JetBrains URL https://certclave.revclamp.com/`
+    );
   }
 });

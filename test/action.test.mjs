@@ -7,23 +7,34 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  ACTION_VERSION,
   MAX_PR_COMMENT_BYTES,
   MAX_STEP_SUMMARY_BYTES,
   PR_COMMENT_MARKER,
   buildSafeMarkdownReport,
   escapeHtmlMarkdown,
+  escapeWorkflowData,
   formatGithubOutputs,
   runGitHubAction,
   validateGithubApiUrl,
 } from '../lib/action_runner.mjs';
 import {
+  formatJson,
   formatJunitXml,
+  formatMarkdown,
   formatSarif,
   formatTerminal,
   sanitizeCsvCell,
+  scrubSarifText,
 } from '../lib/ci_formatters.mjs';
 import { scanFleetDirectory, scanSingleArtifactFile } from '../lib/fleet_scanner.mjs';
-import { loadAndVerifyLicenseFile, signOfflineLicense, verifyOfflineLicense } from '../lib/license_engine.mjs';
+import {
+  VALID_PLANS,
+  loadAndVerifyLicenseFile,
+  parseStrictIsoUtcMs,
+  signOfflineLicense,
+  verifyOfflineLicense,
+} from '../lib/license_engine.mjs';
 import { buildBaselineManifest, evaluateFleetGate } from '../lib/pin_drift_gate.mjs';
 import {
   base64ToBytes,
@@ -1717,12 +1728,12 @@ test('Adversarial private-key smuggling (mislabelled PEM/JKS/PKCS#12), JKS 64-bi
       '\u034F+1',
       '\u180E-1',
       '\u200B@SUM(A1)',
-      '\u202E=1+1',
       '\uFEFF\u00AD \uFF1D1',
     ];
     for (const sample of formulaSamples) {
       assert.equal(sanitizeCsvCell(sample), `'${sample}`, `CSV trigger not neutralized for ${JSON.stringify(sample)}`);
     }
+    assert.equal(sanitizeCsvCell('\u202E=1+1'), "'=1+1", 'BiDi override must be stripped and formula neutralized');
     assert.equal(sanitizeCsvCell('api.example.com'), 'api.example.com');
 
     // 9. Unicode U+2028 / U+2029 normalization in Markdown, HTML-Markdown, and Terminal output
@@ -2156,4 +2167,568 @@ test('CA/B Forum BR 1.6.4 and 6.3.2 inclusive +1000ms validity span across parse
   assert.equal(rInv.parsed.validity.lifetimeMs, -1000);
   assert.equal(rInv.gate.violations.some((v) => v.ruleId === 'INVALID_VALIDITY_RANGE'), true);
   assert.equal(rInv.gate.violations.some((v) => v.ruleId === 'SC081_LIFETIME_EXCEEDED'), false);
+
+  // Verify sub-0.005d excess (100d + 1s inclusive) never formats as "100.00d exceeds <=100d"
+  const sc081ExactMsg = r100Exact.gate.violations.find((v) => v.ruleId === 'SC081_LIFETIME_EXCEEDED')?.message || '';
+  assert.equal(sc081ExactMsg.includes('100.00d exceeds'), false, `Unexpected rounded message: ${sc081ExactMsg}`);
+  assert.match(sc081ExactMsg, /100\.01d \(100d \+ 1s inclusive\) exceeds SC-081v3 <=100d mandate/);
+  assert.equal(r100Exact.gate.tool, 'certclave-github-action');
+});
+
+test('License hardening: maxSeats bounds, whitespace/non-string claims, non-Date nowDate, strict ISO rollover, safe JSON, signature stripping, and monthly/Polar lease refusal', async () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const now = new Date('2026-12-25T12:00:00Z');
+  const baseClaims = {
+    licenseId: 'lic_hardened_01',
+    plan: 'team',
+    org: 'Acme Security',
+    seats: 25,
+    issuedAt: '2026-12-01T00:00:00Z',
+    expiresAt: '2027-12-11T00:00:00Z',
+    graceDays: 14,
+    keyId: 'cc-ed25519-test-v1',
+  };
+
+  assert.equal(VALID_PLANS.team.maxSeats, 100);
+  assert.equal(VALID_PLANS.enterprise.maxSeats, 1000);
+
+  // 1. maxSeats upper/lower bounds
+  const teamAtMax = signOfflineLicense({ ...baseClaims, seats: 100 }, privateKey);
+  assert.equal(verifyOfflineLicense(teamAtMax, { nowDate: now, publicKey }).status, 'VALID');
+  const teamOverMax = signOfflineLicense({ ...baseClaims, seats: 101 }, privateKey);
+  assert.equal(verifyOfflineLicense(teamOverMax, { nowDate: now, publicKey }).status, 'INVALID_SEATS');
+  const entAtMax = signOfflineLicense({ ...baseClaims, plan: 'enterprise', seats: 1000 }, privateKey);
+  assert.equal(verifyOfflineLicense(entAtMax, { nowDate: now, publicKey }).status, 'VALID');
+  const entOverMax = signOfflineLicense({ ...baseClaims, plan: 'enterprise', seats: 1001 }, privateKey);
+  assert.equal(verifyOfflineLicense(entOverMax, { nowDate: now, publicKey }).status, 'INVALID_SEATS');
+  assert.equal(verifyOfflineLicense({ ...teamAtMax, seats: 0 }, { nowDate: now, publicKey }).status, 'INVALID_SEATS');
+  assert.equal(verifyOfflineLicense({ ...teamAtMax, seats: 1.5 }, { nowDate: now, publicKey }).status, 'INVALID_SEATS');
+
+  // 2. Whitespace-only & non-string claims rejected in both signOfflineLicense and verifyOfflineLicense
+  for (const badPatch of [
+    { licenseId: '   ' },
+    { org: ' \t ' },
+    { keyId: '' },
+    { licenseId: 123 },
+    { org: 456 },
+    { keyId: 789 },
+  ]) {
+    assert.throws(() => signOfflineLicense({ ...baseClaims, ...badPatch }, privateKey));
+    const vRes = verifyOfflineLicense({ ...teamAtMax, ...badPatch }, { nowDate: now, publicKey });
+    assert.equal(vRes.valid, false);
+    assert.equal(vRes.status, 'MISSING_CLAIMS');
+  }
+
+  // 3. Non-Date nowDate fails closed across license_engine, action_runner, pin_drift_gate, fleet_scanner, x509_der_parser
+  for (const badNow of ['not-a-date', null, 12345, {}]) {
+    const r = verifyOfflineLicense(teamAtMax, { nowDate: badNow, publicKey });
+    assert.equal(r.valid, false);
+    assert.equal(r.status, 'INVALID_CLOCK');
+    assert.throws(() => buildBaselineManifest({ fileResults: [] }, { nowDate: badNow }), /Invalid evaluation clock timestamp/);
+    assert.throws(
+      () => evaluateFleetGate({ scannedFiles: 0, fileResults: [], notices: [] }, { nowDate: badNow }),
+      /Invalid evaluation clock timestamp/
+    );
+  }
+  assert.throws(() => diagnoseBundle([], null), /Invalid evaluation clock timestamp/);
+  assert.throws(() => diagnoseBundle([], 'not-a-date'), /Invalid evaluation clock timestamp/);
+
+  const fx = buildActionFixtures();
+  try {
+    const badScanSingle = await scanSingleArtifactFile(
+      path.join(fx.workspaceDir, 'certs/api-fullchain.pem'),
+      'certs/api-fullchain.pem',
+      '.pem',
+      1000,
+      { nowDate: 'not-a-date' }
+    );
+    assert.equal(badScanSingle.ok, false);
+    assert.equal(badScanSingle.errorCode, 'INVALID_CLOCK');
+    const badScanDir = await scanFleetDirectory(fx.fleetDir, { nowDate: null });
+    assert.equal(badScanDir.ok, false);
+    assert.equal(badScanDir.errorCode, 'INVALID_CLOCK');
+    const badActionClock = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: 'not-a-date',
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'certs/api-fullchain.pem' },
+    });
+    assert.equal(badActionClock.exitCode, 2);
+    assert.match(badActionClock.stderr, /Invalid evaluation clock timestamp/);
+
+    // 4. Strict ISO rollover rejection & parseSafeJsonObject array/prototype-pollution guards
+    assert.equal(Number.isNaN(parseStrictIsoUtcMs('2027-02-30T00:00:00Z')), true);
+    assert.equal(Number.isNaN(parseStrictIsoUtcMs('2026-02-29T00:00:00Z')), true);
+    assert.equal(Number.isNaN(parseStrictIsoUtcMs('2027-03-01T00:00:00')), true);
+    assert.equal(Number.isFinite(parseStrictIsoUtcMs('2027-03-01T00:00:00+02:00')), true);
+    assert.throws(
+      () => signOfflineLicense({ ...baseClaims, expiresAt: '2027-02-30T00:00:00Z' }, privateKey),
+      /ISO-8601/
+    );
+    assert.equal(
+      verifyOfflineLicense({ ...teamAtMax, expiresAt: '2027-02-30T00:00:00Z' }, { nowDate: now, publicKey }).status,
+      'INVALID_DATES'
+    );
+    assert.equal(verifyOfflineLicense('[]', { nowDate: now, publicKey }).status, 'MALFORMED_LICENSE');
+    assert.equal(
+      verifyOfflineLicense('{"__proto__":{"polluted":true},"version":1}', { nowDate: now, publicKey }).status,
+      'MALFORMED_JSON'
+    );
+    assert.equal(
+      verifyOfflineLicense('{"constructor":{"prototype":{}}}', { nowDate: now, publicKey }).status,
+      'MALFORMED_JSON'
+    );
+
+    // 5. Strip signature from NOT_YET_VALID and EXPIRED claims + renewal link points to certclave-cli.revclamp.com/#pricing
+    const futureRes = verifyOfflineLicense(teamAtMax, { nowDate: new Date('2026-01-01T00:00:00Z'), publicKey });
+    assert.equal(futureRes.status, 'NOT_YET_VALID');
+    assert.equal('signature' in futureRes.claims, false, 'NOT_YET_VALID claims must strip signature');
+    const expiredRes = verifyOfflineLicense(teamAtMax, { nowDate: new Date('2028-06-01T00:00:00Z'), publicKey });
+    assert.equal(expiredRes.status, 'EXPIRED');
+    assert.equal('signature' in expiredRes.claims, false, 'EXPIRED claims must strip signature');
+    assert.ok(expiredRes.error.includes('https://certclave-cli.revclamp.com/#pricing'));
+
+    // 6. Polar cache lease, monthly/online flags, team_monthly/starter, and raw Polar key guidance
+    const polarLeaseDoc = {
+      kind: 'polar_cache_lease',
+      version: 1,
+      licenseId: 'lic_monthly_01',
+      plan: 'team',
+      org: 'Monthly Buyer',
+      seats: 10,
+      issuedAt: '2026-12-20T00:00:00Z',
+      expiresAt: '2026-12-27T00:00:00Z',
+      lastSeenAt: '2026-12-25T00:00:00Z',
+      keyId: 'cc-ed25519-test-v1',
+      signature: teamAtMax.signature,
+    };
+    const leaseRes = verifyOfflineLicense(polarLeaseDoc, { nowDate: now, publicKey });
+    assert.equal(leaseRes.valid, false);
+    assert.equal(leaseRes.status, 'OFFLINE_PLAN_NOT_ALLOWED');
+    assert.match(leaseRes.error, /\$399\/yr/);
+    assert.match(leaseRes.error, /\$999\/yr/);
+    assert.match(leaseRes.error, /\$39\/mo/);
+    assert.ok(leaseRes.error.includes('https://certclave-cli.revclamp.com/#pricing'));
+
+    for (const blockedDoc of [
+      { ...teamAtMax, billingCadence: 'monthly' },
+      { ...teamAtMax, licenseMode: 'online' },
+      { ...teamAtMax, plan: 'team_monthly' },
+      { ...teamAtMax, plan: 'starter' },
+    ]) {
+      const res = verifyOfflineLicense(blockedDoc, { nowDate: now, publicKey });
+      assert.equal(res.valid, false);
+      assert.equal(res.status, 'OFFLINE_PLAN_NOT_ALLOWED');
+    }
+
+    const rawKeyRes = verifyOfflineLicense('CERTCLAVE-ABCD-1234-EFGH-5678', { nowDate: now, publicKey });
+    assert.equal(rawKeyRes.valid, false);
+    assert.equal(rawKeyRes.status, 'MALFORMED_JSON');
+    assert.match(rawKeyRes.error, /certclave-pro activate/);
+    assert.match(rawKeyRes.error, /\$399\/yr/);
+    assert.match(rawKeyRes.error, /\$999\/yr/);
+
+    const leaseAction = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: JSON.stringify(polarLeaseDoc),
+        INPUT_PATH: 'certs',
+      },
+    });
+    assert.equal(leaseAction.exitCode, 2);
+    assert.match(leaseAction.stderr, /OFFLINE_PLAN_NOT_ALLOWED/);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Pre-format XML/JSON secret scrubbing, formatJson token redaction, BiDi stripping, and formatMarkdown HTML escaping', async () => {
+  const fx = buildActionFixtures();
+  try {
+    const now = new Date('2026-12-25T12:00:00Z');
+    const xmlSecret = 'sec<>&"\'tok_99';
+    const jsonSecret = 'sec"quote\\tok_88';
+    const unenvGhp = ['gh', 'p_'].join('') + 'A1B2C3D4E5F6G7H8I9J0K1L2M3N4';
+    const bidi = '\u202E';
+    const hostileCn = `${bidi}${xmlSecret} ${jsonSecret} ${unenvGhp} <script>alert(1)</script>`;
+
+    const synthDer = buildSyntheticCertDer({
+      cn: hostileCn,
+      notBefore: '261201000000Z',
+      notAfter: '270315000000Z', // >100d so violations also carry subjectCn
+    });
+    const hostilePath = path.join(fx.workspaceDir, 'hostile_secrets.der');
+    fs.writeFileSync(hostilePath, synthDer);
+
+    const sumFile = path.join(fx.tmp, 'scrub_summary.md');
+    const res = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_STEP_SUMMARY: sumFile,
+        'INPUT_GITHUB-TOKEN': xmlSecret,
+        GITHUB_TOKEN: jsonSecret,
+        INPUT_PATH: 'hostile_secrets.der',
+        INPUT_TARGET: '100',
+        'INPUT_SARIF-FILE': 'scrub/out.sarif',
+        'INPUT_JUNIT-FILE': 'scrub/out.xml',
+        'INPUT_JSON-FILE': 'scrub/out.json',
+      },
+    });
+    assert.equal(res.exitCode, 1);
+
+    const sarifOut = fs.readFileSync(path.join(fx.workspaceDir, 'scrub/out.sarif'), 'utf8');
+    const junitOut = fs.readFileSync(path.join(fx.workspaceDir, 'scrub/out.xml'), 'utf8');
+    const jsonOut = fs.readFileSync(path.join(fx.workspaceDir, 'scrub/out.json'), 'utf8');
+    const summaryOut = fs.readFileSync(sumFile, 'utf8');
+    const stdoutClean = stripAddMaskLines(res.stdout);
+
+    // Pre-format scrub must prevent XML-escaped and JSON-escaped secret survival + strip BiDi + redact un-env tokens
+    assert.equal(junitOut.includes('sec&lt;&gt;&amp;&quot;&apos;tok_99'), false, 'JUnit leaked XML-escaped secret');
+    assert.equal(junitOut.includes(xmlSecret), false);
+    assert.equal(sarifOut.includes('sec\\"quote\\\\tok_88'), false, 'SARIF leaked JSON-escaped secret');
+    assert.equal(jsonOut.includes('sec\\"quote\\\\tok_88'), false, 'JSON leaked JSON-escaped secret');
+    assert.equal(jsonOut.includes(unenvGhp), false, 'JSON leaked un-env GitHub PAT');
+    assert.doesNotThrow(() => JSON.parse(sarifOut));
+    assert.doesNotThrow(() => JSON.parse(jsonOut));
+
+    for (const [name, text] of Object.entries({ sarifOut, junitOut, jsonOut, summaryOut, stdoutClean })) {
+      assert.equal(text.includes(xmlSecret), false, `${name} leaked xmlSecret`);
+      assert.equal(text.includes(jsonSecret), false, `${name} leaked jsonSecret`);
+      assert.equal(text.includes(unenvGhp), false, `${name} leaked un-env token`);
+      assert.equal(/[\u202A-\u202E\u2066-\u2069]/.test(text), false, `${name} retained BiDi control chars`);
+    }
+
+    // Baseline mode also scrubs secrets before JSON.stringify
+    const blRes = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        GITHUB_TOKEN: jsonSecret,
+        INPUT_PATH: 'hostile_secrets.der',
+        INPUT_MODE: 'baseline',
+        'INPUT_BASELINE-OUT': 'scrub/pins.json',
+      },
+    });
+    assert.equal(blRes.exitCode, 0, blRes.stderr || blRes.stdout);
+    const baselineRaw = fs.readFileSync(path.join(fx.workspaceDir, 'scrub/pins.json'), 'utf8');
+    assert.equal(baselineRaw.includes('sec\\"quote\\\\tok_88'), false, 'Baseline leaked JSON-escaped secret');
+    assert.equal(baselineRaw.includes(unenvGhp), false, 'Baseline leaked un-env PAT');
+    assert.equal(/[\u202A-\u202E\u2066-\u2069]/.test(baselineRaw), false, 'Baseline retained BiDi chars');
+    assert.equal(JSON.parse(baselineRaw).generator, 'certclave-github-action');
+
+    // Direct library formatJson & formatMarkdown + escapeWorkflowData/escapeHtmlMarkdown/scrubSarifText
+    const directReport = {
+      passed: false,
+      standard: 'CA/B Forum Ballot SC-081v3',
+      targetDays: 100,
+      phase: 'Phase 2',
+      minDays: 14,
+      scannedFiles: 1,
+      artifactCount: 1,
+      inventory: [
+        {
+          artifactId: 'a.pem[0]',
+          format: 'PEM',
+          role: 'Leaf',
+          subjectCn: `\u202E<script>alert(1)</script>${unenvGhp}\x07`,
+          lifetimeDays: 90,
+          daysRemaining: 60,
+          pin: 'sha256/abc',
+          status: 'FAIL',
+        },
+      ],
+      violations: [
+        {
+          ruleId: 'TEST',
+          severity: 'error',
+          artifactId: 'a.pem[0]',
+          subjectCn: '<img onerror=1>',
+          message: `bad ${unenvGhp} \u2066[x](javascript:1)`,
+        },
+      ],
+      warnings: [],
+      notices: ['\u202E<svg onload=1>'],
+    };
+    const directJson = formatJson(directReport);
+    assert.equal(directJson.includes(unenvGhp), false, 'Direct formatJson must scrub tokens');
+    assert.equal(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202A-\u202E\u2066-\u2069]/.test(directJson), false);
+    const directMd = formatMarkdown(directReport);
+    assert.equal(directMd.includes('<script>'), false, 'Direct formatMarkdown must HTML-escape <script>');
+    assert.equal(directMd.includes('<img'), false, 'Direct formatMarkdown must HTML-escape <img>');
+    assert.equal(directMd.includes('<svg'), false, 'Direct formatMarkdown must HTML-escape notices');
+    assert.equal(/[\u202A-\u202E\u2066-\u2069]/.test(directMd), false);
+    assert.equal(/[\u202A-\u202E\u2066-\u2069]/.test(scrubSarifText('\u202A\u202E\u2066\u2069ok')), false);
+    assert.equal(/[\u202A-\u202E\u2066-\u2069]/.test(escapeWorkflowData('\u202A\u202E\u2066\u2069ok')), false);
+    assert.equal(/[\u202A-\u202E\u2066-\u2069]/.test(escapeHtmlMarkdown('\u202A\u202E\u2066\u2069ok')), false);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Encrypted .p12 notices, SCAN_INCOMPLETE fail-closed on mixed fleets / >32-block PEM / unreadable dirs, and Action-native output labels', async () => {
+  const fx = buildActionFixtures();
+  const unreadableDirs = [];
+  try {
+    const now = new Date('2026-12-25T12:00:00Z');
+    const leafPem = fs.readFileSync(path.join(fx.keysDir, 'leaf.pem'), 'utf8');
+
+    // Build standard password-encrypted PKCS#12 (cert bags encrypted, NO -certpbe NONE)
+    const encP12Path = path.join(fx.workspaceDir, 'encrypted_only.p12');
+    ossl(fx.keysDir, [
+      'pkcs12', '-export',
+      '-in', 'leaf.pem',
+      '-inkey', 'leaf.key',
+      '-passout', 'pass:demo1234',
+      '-out', encP12Path,
+    ]);
+
+    // 1. Single encrypted .p12 -> exit 2 WITH ::warning:: notice containing -certpbe NONE guidance
+    const singleEncRes = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'encrypted_only.p12', INPUT_TARGET: '100' },
+    });
+    assert.equal(singleEncRes.exitCode, 2);
+    assert.match(singleEncRes.stdout, /::warning title=CertClave ScanNotice::.*-certpbe NONE/);
+    assert.match(singleEncRes.stderr, /-certpbe NONE/);
+
+    // 2. Mixed directory (valid leaf.pem + encrypted.p12) -> NEVER silent PASS; fails closed with exit 1 & SCAN_INCOMPLETE
+    const mixedP12Dir = path.join(fx.workspaceDir, 'mixed_p12');
+    fs.mkdirSync(mixedP12Dir);
+    fs.writeFileSync(path.join(mixedP12Dir, 'leaf.pem'), leafPem);
+    fs.copyFileSync(encP12Path, path.join(mixedP12Dir, 'encrypted.p12'));
+    const mixedP12Res = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'mixed_p12', INPUT_TARGET: '100' },
+    });
+    assert.equal(mixedP12Res.exitCode, 1, 'Mixed dir with encrypted .p12 must never silently pass');
+    assert.equal(mixedP12Res.outputs.passed, 'false');
+    assert.ok(mixedP12Res.report.violations.some((v) => v.ruleId === 'SCAN_INCOMPLETE'));
+    assert.match(mixedP12Res.stdout, /Notices:/);
+    assert.match(mixedP12Res.stdout, /encrypted\.p12/);
+    assert.match(mixedP12Res.stdout, /-certpbe NONE/);
+    assert.match(mixedP12Res.stdout, /::error file=encrypted\.p12,title=CertClave SCAN_INCOMPLETE::/);
+    assert.match(mixedP12Res.stdout, /::warning title=CertClave ScanNotice::/);
+
+    // 3. >32-block PEM bundle -> fails closed with exit 1 & SCAN_INCOMPLETE
+    const bigPemDir = path.join(fx.workspaceDir, 'big_pem');
+    fs.mkdirSync(bigPemDir);
+    fs.writeFileSync(path.join(bigPemDir, 'bundle33.pem'), Array.from({ length: 33 }, () => leafPem).join('\n'));
+    const bigPemRes = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'big_pem', INPUT_TARGET: '100' },
+    });
+    assert.equal(bigPemRes.exitCode, 1);
+    assert.ok(bigPemRes.report.violations.some((v) => v.ruleId === 'SCAN_INCOMPLETE'));
+    assert.match(bigPemRes.stdout, /Notices:/);
+    assert.match(bigPemRes.stdout, /32 PEM blocks/);
+
+    // 4. Unreadable subdirectory (when non-root) -> fails closed with exit 1 & SCAN_INCOMPLETE
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const unreadDir = path.join(fx.workspaceDir, 'with_unreadable');
+      const lockedSub = path.join(unreadDir, 'locked');
+      fs.mkdirSync(lockedSub, { recursive: true });
+      fs.writeFileSync(path.join(unreadDir, 'leaf.pem'), leafPem);
+      fs.chmodSync(lockedSub, 0o000);
+      unreadableDirs.push(lockedSub);
+      const unreadRes = await runGitHubAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'with_unreadable', INPUT_TARGET: '100' },
+      });
+      assert.equal(unreadRes.exitCode, 1);
+      assert.ok(unreadRes.report.violations.some((v) => v.ruleId === 'SCAN_INCOMPLETE'));
+      assert.match(unreadRes.stdout, /Skipped unreadable directory/);
+    }
+
+    // 5. Escaping symlink emits stdout Notice + ::warning:: without --dir CLI flag leak
+    const symNoticeDir = path.join(fx.workspaceDir, 'sym_notice_dir');
+    fs.mkdirSync(symNoticeDir);
+    fs.writeFileSync(path.join(symNoticeDir, 'ok.pem'), leafPem);
+    fs.symlinkSync(path.join(fx.tmp, 'nonexistent_target.pem'), path.join(symNoticeDir, 'dangling.pem'));
+    const symNoticeRes = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'sym_notice_dir', INPUT_TARGET: '100' },
+    });
+    assert.equal(symNoticeRes.exitCode, 0);
+    assert.match(symNoticeRes.stdout, /Notices:/);
+    assert.match(symNoticeRes.stdout, /::warning title=CertClave ScanNotice::.*dangling\.pem/);
+
+    // 6. Zero CLI flag leaks (--min-days / --dir / --max-files) in Action outputs
+    const leadTimeRes = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: 'certs/api-fullchain.pem',
+        INPUT_TARGET: '100',
+        'INPUT_MIN-DAYS': '200',
+        'INPUT_SARIF-FILE': 'lead.sarif',
+      },
+    });
+    assert.equal(leadTimeRes.exitCode, 1);
+    const leadSarif = fs.readFileSync(path.join(fx.workspaceDir, 'lead.sarif'), 'utf8');
+    assert.equal(leadTimeRes.stdout.includes('--min-days'), false);
+    assert.equal(leadSarif.includes('--min-days'), false);
+    assert.match(leadTimeRes.stdout, /min-days 200/);
+    assert.equal(JSON.parse(leadSarif).runs[0].tool.driver.version, ACTION_VERSION);
+  } finally {
+    for (const d of unreadableDirs) {
+      try {
+        fs.chmodSync(d, 0o700);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Defense-in-depth & strict DER parity: SAFE_REPO_RE traversal, RUNNER_TEMP relPath, manifest pin disagreement, and strict DER BOOLEAN/constructed checks', async () => {
+  const fx = buildActionFixtures();
+  try {
+    const now = new Date('2026-12-25T12:00:00Z');
+
+    // 1. SAFE_REPO_RE rejects . and .. owner/repo segments before any fetch
+    let fetchCalls = 0;
+    for (const badRepo of ['../admin', './admin', 'org/..', 'org/.']) {
+      const r = await runGitHubAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          return { status: 200, headers: new Headers(), json: async () => [] };
+        },
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          GITHUB_REPOSITORY: badRepo,
+          GITHUB_REF: 'refs/pull/99/merge',
+          'INPUT_GITHUB-TOKEN': 'ghp_testtoken1234567890',
+          'INPUT_POST-PR-COMMENT': 'true',
+          INPUT_PATH: 'certs/api-fullchain.pem',
+        },
+      });
+      assert.equal(r.exitCode, 0);
+    }
+    assert.equal(fetchCalls, 0, 'Traversal GITHUB_REPOSITORY must never issue a fetch');
+
+    // 2. Single file inside RUNNER_TEMP derives relPath without '../' segments
+    const runnerTemp = path.join(fx.tmp, 'runner_temp');
+    fs.mkdirSync(runnerTemp);
+    const tempCertPath = path.join(runnerTemp, 'temp_cert.pem');
+    fs.copyFileSync(path.join(fx.keysDir, 'leaf.pem'), tempCertPath);
+    const tempRun = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        RUNNER_TEMP: runnerTemp,
+        INPUT_PATH: tempCertPath,
+        INPUT_TARGET: '100',
+      },
+    });
+    assert.equal(tempRun.exitCode, 0, tempRun.stderr || tempRun.stdout);
+    const artId = tempRun.report.inventory[0].artifactId;
+    assert.equal(artId.includes('..'), false, `RUNNER_TEMP artifactId leaked traversal: ${artId}`);
+    assert.equal(artId, 'temp_cert.pem[0]');
+
+    // 3. Manifest disagreement between spkiSha256Base64 and pin fails closed in both action_runner and evaluateFleetGate
+    const badManifestPath = path.join(fx.workspaceDir, 'disagree_pins.json');
+    const disagreeManifest = {
+      pins: [
+        {
+          id: 'certs/api-fullchain.pem[0]',
+          spkiSha256Base64: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+          pin: 'sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
+        },
+      ],
+    };
+    fs.writeFileSync(badManifestPath, JSON.stringify(disagreeManifest));
+    const disagreeAction = await runGitHubAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: 'certs/api-fullchain.pem',
+        INPUT_MODE: 'pin-check',
+        INPUT_MANIFEST: 'disagree_pins.json',
+      },
+    });
+    assert.equal(disagreeAction.exitCode, 2);
+    assert.match(disagreeAction.stderr, /disagree/i);
+
+    const scanOk = await scanFleetDirectory(fx.fleetDir, { maxFiles: 10, nowDate: now });
+    const disagreeGate = evaluateFleetGate(scanOk, {
+      targetDays: 100,
+      minDays: 0,
+      nowDate: now,
+      manifest: disagreeManifest,
+    });
+    assert.equal(disagreeGate.passed, false);
+    assert.ok(disagreeGate.violations.some((v) => v.ruleId === 'PIN_MANIFEST_INVALID'));
+
+    // 4. Strict DER BOOLEAN (0x01 rejected) & constructed-tag checks in x509_der_parser
+    const bcOid = Buffer.from([0x55, 0x1d, 0x13]);
+    const ekuOid = Buffer.from([0x55, 0x1d, 0x25]);
+
+    // 4a. Non-DER critical BOOLEAN byte (0x01 instead of 0xFF) on extension -> throws
+    const nonDerCritExt = makeDerTag(
+      0x30,
+      Buffer.concat([makeDerTag(0x06, bcOid), Buffer.from([0x01, 0x01, 0x01]), makeDerTag(0x04, makeDerTag(0x30, Buffer.alloc(0)))])
+    );
+    await assert.rejects(
+      () => parseX509CertificateDer(buildSyntheticCertDer({ extensions: [nonDerCritExt] })),
+      /Non-DER critical BOOLEAN/
+    );
+
+    // 4b. Non-DER BasicConstraints cA BOOLEAN (0x01) on critical extension -> flagged malformedCriticalExtensionOIDs
+    const nonDerBcVal = makeDerTag(0x30, Buffer.from([0x01, 0x01, 0x01]));
+    const nonDerBcCert = await parseX509CertificateDer(
+      buildSyntheticCertDer({ extensions: [buildDerExt(bcOid, nonDerBcVal, true)] })
+    );
+    assert.ok(nonDerBcCert.malformedCriticalExtensionOIDs.includes('2.5.29.19'));
+
+    // 4c. Non-OID element inside critical extKeyUsage -> flagged malformedCriticalExtensionOIDs
+    const badEkuVal = makeDerTag(0x30, Buffer.from([0x02, 0x01, 0x05]));
+    const badEkuCert = await parseX509CertificateDer(
+      buildSyntheticCertDer({ extensions: [buildDerExt(ekuOid, badEkuVal, true)] })
+    );
+    assert.ok(badEkuCert.malformedCriticalExtensionOIDs.includes('2.5.29.37'));
+
+    // 4d. Non-constructed RDN SET (primitive tag 0x11 instead of constructed 0x31) inside Name -> throws
+    const sha256EcdsaOid = Buffer.from([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
+    const sigAlg = makeDerTag(0x30, makeDerTag(0x06, sha256EcdsaOid));
+    const badName = makeDerTag(0x30, makeDerTag(0x11, Buffer.from([0x05, 0x00])));
+    const validity = makeDerTag(
+      0x30,
+      Buffer.concat([makeDerTag(0x17, Buffer.from('261201000000Z', 'ascii')), makeDerTag(0x17, Buffer.from('270201000000Z', 'ascii'))])
+    );
+    const spki = makeDerTag(
+      0x30,
+      Buffer.concat([
+        makeDerTag(0x30, makeDerTag(0x06, Buffer.from([0x2b, 0x65, 0x70]))),
+        makeDerTag(0x03, Buffer.concat([Buffer.from([0x00]), Buffer.alloc(32, 0x11)])),
+      ])
+    );
+    const tbsBadName = makeDerTag(
+      0x30,
+      Buffer.concat([makeDerTag(0xa0, Buffer.from([0x02, 0x01, 0x02])), makeDerTag(0x02, Buffer.from([0x01])), sigAlg, badName, validity, badName, spki])
+    );
+    const badNameCert = new Uint8Array(
+      makeDerTag(0x30, Buffer.concat([tbsBadName, sigAlg, makeDerTag(0x03, Buffer.concat([Buffer.from([0x00]), Buffer.alloc(64, 0x22)]))]))
+    );
+    await assert.rejects(() => parseX509CertificateDer(badNameCert), /Invalid X\.509 Name RDN SET/);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
 });
